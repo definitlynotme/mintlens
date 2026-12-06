@@ -1,0 +1,22 @@
+name = "mintlens-api"
+main = "src/worker.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+COINGECKO_BASE_URL = "https://pro-api.coingecko.com/api/v3"
+SOLANA_MAINNET_RPC = "https://api.mainnet-beta.solana.com"
+JUPITER_QUOTE_URL = "https://lite-api.jup.ag/swap/v1/quote"
+
+# Configure secrets via CLI (NEVER put real keys in wrangler.toml):
+#   npx wrangler secret put COINGECKO_API_KEY
+#   npx wrangler secret put SESSION_SECRET
+
+# Optional KV namespace for persistent watchdog alerts (create via `npx wrangler kv namespace create ALERTS_KV`):
+# [[kv_namespaces]]
+# binding = "ALERTS_KV"
+# id = "replace_with_kv_namespace_id"
+
+# Optional Cron trigger to evaluate push watchdogs every 5 minutes:
+# [triggers]
+# crons = ["*/5 * * * *"]

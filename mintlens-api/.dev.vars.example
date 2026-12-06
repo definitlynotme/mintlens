@@ -1,0 +1,6 @@
+# Copy to .dev.vars for local `npx wrangler dev` testing (NEVER commit .dev.vars!)
+COINGECKO_API_KEY=CG-replace-with-your-analyst-api-key
+SESSION_SECRET=replace-with-random-32-byte-hex-secret
+COINGECKO_BASE_URL=https://pro-api.coingecko.com/api/v3
+SOLANA_MAINNET_RPC=https://api.mainnet-beta.solana.com
+JUPITER_QUOTE_URL=https://lite-api.jup.ag/swap/v1/quote

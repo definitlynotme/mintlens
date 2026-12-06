@@ -1,0 +1,10 @@
+# Workspace-level ignore for Track 2 (seeker-mobile)
+.env
+.env.*
+!.env.example
+*.jks
+*.keystore
+*.apk
+*.aab
+node_modules/
+/tools/
