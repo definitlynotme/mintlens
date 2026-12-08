@@ -147,7 +147,7 @@ MintLens screens for risk. It cannot promise a token is safe, and nothing in it 
 
 - The app's only configuration is `EXPO_PUBLIC_API_BASE_URL`, a public URL.
 - Secrets exist in two places only: Cloudflare Worker secrets in production and `mintlens-api/.dev.vars` (gitignored) on a developer machine.
-- `npm run release` ends with a scan of every file packed in the APK and every file git would publish. It looks for key shapes, for any direct CoinGecko host or key header inside the app, and, verbatim, for the real secret values on the build machine. The build fails if anything matches. Run it on its own with `npm run scan:secrets`.
+- `npm run release` ends with a scan of every file packed in the APK and every file git would publish. It looks for key shapes, for any direct CoinGecko host or key header inside the app, and, verbatim, for the real secret values on the build machine. It also looks for the build machine's own folder paths, which C++ assertions would otherwise carry into the native libraries; a config plugin remaps them at compile time. The build fails if anything matches. Run it on its own with `npm run scan:secrets`.
 - Sessions are HMAC-signed, wallet-scoped and expire after seven days. They grant access to that wallet's watchdog rules and nothing else.
 - Swap and stamp transactions are built server-side but signed only in the user's wallet, which shows the full transaction. The devnet relayer validates that a transaction is byte-for-byte the Memo it prepared before co-signing.
 - Release builds allow cleartext HTTP only to loopback (for a self-hosted API through `adb reverse`); everything else is HTTPS. App backup is disabled.

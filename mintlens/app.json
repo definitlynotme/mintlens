@@ -95,6 +95,7 @@
       "expo-sharing",
       "expo-background-task",
       "./plugins/with-windows-short-cxx",
+      "./plugins/with-private-build-paths",
       "./plugins/with-share-intent",
       "./plugins/with-optional-camera",
       "./plugins/with-network-security",

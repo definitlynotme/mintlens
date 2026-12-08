@@ -151,5 +151,5 @@ if (certificate) {
   }
 }
 console.log(
-  `  Secret scan: clean (${scan.apk.entries} packed files, ${scan.repo.scanned} repository files, ${scan.secretValuesChecked} local secret values searched for)`,
+  `  Secret scan: clean (${scan.apk.entries} packed files, ${scan.repo.scanned} repository files, ${scan.secretValuesChecked} local secret values${scan.machinePathsChecked ? ' and the folder paths of this machine' : ''} searched for)`,
 )

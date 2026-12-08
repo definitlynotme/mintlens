@@ -4,11 +4,13 @@
 //   npm run scan:secrets                      every file git would publish from this repository
 //   npm run scan:secrets -- --apk <file.apk>  …and every file packed inside a built APK
 //
-// Two kinds of check:
+// Three kinds of check:
 //   1. Shapes: CoinGecko keys, private keys, well-known token formats, filled-in secret assignments.
 //      Inside an APK also anything that would let the app reach CoinGecko without the MintLens API.
 //   2. Values: the real secrets on this machine (mintlens-api/.dev.vars, .env files, the release
 //      signing file) are read and searched for verbatim. Matches are reported by name, never printed.
+//   3. Places: the folders of the machine that runs the scan (home and project). Compilers copy
+//      source paths into native libraries, and with them the account name of whoever built the APK.
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -81,6 +83,20 @@ function localSecrets() {
   return found
 }
 
+/** This machine's home and project folders, in both slash styles, lower-cased for a case-blind search. */
+function machinePaths() {
+  const found = new Set()
+  for (const folder of [homedir(), repoRoot]) {
+    // A very short home ("/root") would match unrelated text, and a bare drive or "/" would match everything.
+    if (!folder || folder.length < 8) continue
+    found.add(folder.replace(/\\/g, '/').toLowerCase())
+    found.add(folder.replace(/\//g, '\\').toLowerCase())
+  }
+  return [...found]
+}
+
+const MACHINE_PATHS = machinePaths()
+
 function scanText(text, where, secrets, findings, { apk = false } = {}) {
   const rules = apk ? [...SHAPES, ...APK_ONLY] : SHAPES
   for (const rule of rules) {
@@ -95,6 +111,11 @@ function scanText(text, where, secrets, findings, { apk = false } = {}) {
   }
   for (const secret of secrets) {
     if (text.includes(secret.value)) findings.push(`${where}: contains the value of ${secret.label}`)
+  }
+  if (MACHINE_PATHS.length > 0) {
+    const lower = text.toLowerCase()
+    if (MACHINE_PATHS.some((folder) => lower.includes(folder)))
+      findings.push(`${where}: contains a folder path of this machine (home or project directory)`)
   }
 }
 
@@ -171,7 +192,13 @@ export function runScan({ apk, expectInBundle } = {}) {
   const secrets = localSecrets()
   const repo = scanRepository(secrets, findings)
   const apkResult = apk ? scanApk(apk, secrets, findings, expectInBundle) : null
-  return { findings, repo, apk: apkResult, secretValuesChecked: secrets.length }
+  return {
+    findings,
+    repo,
+    apk: apkResult,
+    secretValuesChecked: secrets.length,
+    machinePathsChecked: MACHINE_PATHS.length > 0,
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -186,10 +213,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   console.log(`Repository: ${result.repo.scanned} text files scanned (${result.repo.listed} files git would publish).`)
   if (result.apk) console.log(`APK: ${result.apk.entries} packed files scanned.`)
   console.log(`Local secret values searched for verbatim: ${result.secretValuesChecked}.`)
+  if (result.machinePathsChecked) console.log('Folder paths of this machine searched for: home and project directory.')
   if (result.findings.length > 0) {
     console.error(`\n${result.findings.length} finding(s):`)
     for (const finding of result.findings) console.error(`  ✗ ${finding}`)
     process.exit(1)
   }
-  console.log('No secrets found.')
+  console.log(result.machinePathsChecked ? 'No secrets and no paths of this machine found.' : 'No secrets found.')
 }
