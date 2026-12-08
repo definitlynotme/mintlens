@@ -73,10 +73,12 @@ export async function issueSession(env: Env, wallet: string, now = Date.now()): 
 }
 
 export async function verifySession(env: Env, token: string, now = Date.now()): Promise<string | null> {
+  // Outside the try: a server without a secret answers 503, not "your session is invalid".
+  const secret = sessionSecret(env)
   const parts = token.split('.')
   if (parts.length !== 3) return null
   try {
-    const expected = await hmacSha256(sessionSecret(env), `${parts[0]}.${parts[1]}`)
+    const expected = await hmacSha256(secret, `${parts[0]}.${parts[1]}`)
     if (!bytesEqual(expected, base64ToBytes(parts[2]))) return null
     const header = JSON.parse(new TextDecoder().decode(base64ToBytes(parts[0]))) as { alg?: string }
     if (header.alg !== 'HS256') return null
@@ -142,10 +144,22 @@ export async function verifySignIn(env: Env, body: SignInBody, origin: string, n
   if (expiration && Date.parse(expiration) < now) throw fail('Sign-in challenge expired. Try again.', 'expired')
 
   // One-time use: a captured sign-in cannot be replayed while the nonce is still live.
+  // Storage trouble (such as the daily KV write limit) must not lock everyone out: the signature, the
+  // HMAC-tagged nonce and its five-minute expiry still hold, so a failed lookup or write is logged and skipped.
   const store = getStore(env)
   const usedKey = `nonce:${nonce}`
-  if ((await store.get(usedKey)) !== null) throw fail('Sign-in challenge was already used. Try again.', 'nonce_reused')
-  await store.put(usedKey, '1', NONCE_TTL_SECONDS * 2)
+  let used = false
+  try {
+    used = (await store.get(usedKey)) !== null
+  } catch (error) {
+    console.error('mintlens-api: used-nonce lookup failed:', error instanceof Error ? error.message : 'unknown')
+  }
+  if (used) throw fail('Sign-in challenge was already used. Try again.', 'nonce_reused')
+  try {
+    await store.put(usedKey, '1', NONCE_TTL_SECONDS * 2)
+  } catch (error) {
+    console.error('mintlens-api: could not record a used nonce:', error instanceof Error ? error.message : 'unknown')
+  }
 
   return issueSession(env, wallet, now)
 }

@@ -1,11 +1,11 @@
 import { checkAlerts, createAlert, deleteAlert, eventsSince, listAlerts, runScheduledChecks, sendTestAlert, updateAlert } from './alerts.ts'
 import { issueNonce, requireSession, verifySignIn } from './auth.ts'
-import { ATTRIBUTION, type HealthResponse } from './contract.ts'
+import { ATTRIBUTION, type ApiError, type HealthResponse } from './contract.ts'
 import { createCtx, memo, type Ctx } from './ctx.ts'
-import type { Env } from './env.ts'
+import { sessionsConfigured, type Env } from './env.ts'
 import { ICON_PNG_BASE64 } from './icon.ts'
 import { landingPage, privacyPage, termsPage } from './pages.ts'
-import { buildRadar, buildRwaDetail, buildSearch, parseDuration } from './market.ts'
+import { buildRadar, buildRwaDetail, buildSearch, parseDuration, poolTokenOf } from './market.ts'
 import { prepareStamp, relayerStatus, sponsorshipAvailable, submitStamp } from './stamp.ts'
 import { base64ToBytes, probeRpc } from './solana.ts'
 import { getStore } from './store.ts'
@@ -15,7 +15,8 @@ import { HttpError, cachedJson, errorJson, json, preflight, readJsonBody } from 
 import { buildWalletAudit } from './wallet.ts'
 import { buildOhlcv, buildXRay, isSettled, parseRange } from './xray.ts'
 
-export const VERSION = '1.0.0'
+// Not exported: workerd treats every named export of the main module as an entrypoint and refuses one that is not a handler.
+const VERSION = '1.1.0'
 
 interface ExecutionContextLike {
   waitUntil(work: Promise<unknown>): void
@@ -36,8 +37,27 @@ function rateLimit(key: string, limit: number, windowMs: number): number | null 
   return bucket.count > limit ? Math.ceil((bucket.resetAt - now) / 1000) : null
 }
 
+/** Distinct tokens each client may X-Ray per minute: rescans are cached, but every new token costs upstream calls. */
+const XRAY_MINTS_PER_MINUTE = 20
+const xrayMints = new Map<string, { mints: Set<string>; resetAt: number }>()
+
+function xrayBudget(ip: string, mint: string): number | null {
+  const now = Date.now()
+  let entry = xrayMints.get(ip)
+  if (!entry || entry.resetAt <= now) {
+    if (xrayMints.size > 5000) xrayMints.clear()
+    entry = { mints: new Set(), resetAt: now + 60_000 }
+    xrayMints.set(ip, entry)
+  }
+  if (entry.mints.has(mint)) return null
+  if (entry.mints.size >= XRAY_MINTS_PER_MINUTE) return Math.ceil((entry.resetAt - now) / 1000)
+  entry.mints.add(mint)
+  return null
+}
+
 export function resetRateLimitsForTests(): void {
   buckets.clear()
+  xrayMints.clear()
 }
 
 function clientKey(request: Request): string {
@@ -59,8 +79,10 @@ async function health(ctx: Ctx): Promise<HealthResponse> {
     features: {
       analyst: ctx.cg.tier === 'analyst',
       alertsStorage: getStore(ctx.env).kind,
-      sponsoredStamps: await sponsorshipAvailable(ctx),
-      swap: true,
+      sponsoredStamps: sessionsConfigured(ctx.env) && (await sponsorshipAvailable(ctx)),
+      // Swap quotes are sealed with the session secret, so swaps need it too.
+      swap: sessionsConfigured(ctx.env),
+      sessions: sessionsConfigured(ctx.env),
     },
     attribution: ATTRIBUTION,
     time: new Date().toISOString(),
@@ -123,7 +145,8 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
   const ip = clientKey(request)
   const writes = method !== 'GET'
   const retryAfter = rateLimit(`${writes ? 'w' : 'r'}:${ip}`, writes ? 40 : 180, 60_000)
-  if (retryAfter !== null) return errorJson(429, 'Too many requests. Slow down a little.', 'rate_limited', { 'Retry-After': String(retryAfter) })
+  // This server's own limit, not CoinGecko's: a code of its own so the app does not blame the data provider.
+  if (retryAfter !== null) return errorJson(429, 'Too many requests from this device. Try again in a moment.', 'client_rate_limited', { 'Retry-After': String(retryAfter) })
 
   // ── Public market data (all backed by CoinGecko) ──
   if (method === 'GET') {
@@ -131,9 +154,16 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
     if (path === '/v1/health/rpc') return json(await rpcStatus(ctx), 200, { 'Cache-Control': 'no-store' })
 
     if (seg[1] === 'xray' && seg.length === 3) {
+      const wait = xrayBudget(ip, seg[2])
+      if (wait !== null) return errorJson(429, 'Too many different tokens scanned from this device. Try again in a minute.', 'client_rate_limited', { 'Retry-After': String(wait) })
       const xray = await buildXRay(ctx, seg[2])
-      // A scan that is still missing a slow source is not worth keeping: the app asks again a few seconds later.
-      return xray ? cachedJson(xray, isSettled(xray) ? 15 : 2) : errorJson(404, 'No token found at this address', 'not_found')
+      // A scan with gaps is never kept by clients or caches: the next request should try the missing sources again.
+      if (xray?.risk.incomplete) return json(xray, 200, { 'Cache-Control': 'no-store' })
+      if (xray) return cachedJson(xray, isSettled(xray) ? 15 : 2)
+      // A pool address (what DexScreener-style links share) is not a token: name the token it trades.
+      const pool = await poolTokenOf(ctx, seg[2]).catch(() => null)
+      const notFound: ApiError = { error: 'No token found at this address', code: 'not_found', ...(pool ? { pool: { mint: pool.mint, symbol: pool.symbol } } : {}) }
+      return json(notFound, 404, { 'Cache-Control': 'no-store' })
     }
     if (seg[1] === 'ohlcv' && seg.length === 3) {
       return cachedJson(await buildOhlcv(ctx, seg[2], parseRange(url.searchParams.get('range')), url.searchParams.get('pool')), 20)
@@ -199,6 +229,6 @@ export default {
     return handleRequest(request, env, undefined, execution)
   },
   async scheduled(_event: unknown, env: Env, execution: ExecutionContextLike): Promise<void> {
-    execution.waitUntil(runScheduledChecks(createCtx(env)))
+    execution.waitUntil(runScheduledChecks(createCtx(env, undefined, (work) => execution.waitUntil(work))))
   },
 }

@@ -1,8 +1,8 @@
-import { ATTRIBUTION, type HoldingFlag, type WalletAuditResponse, type WalletHolding, type WalletPnlToken } from './contract.ts'
+import { ATTRIBUTION, type HoldingFlag, type SourceState, type WalletAuditResponse, type WalletHolding, type WalletPnlToken } from './contract.ts'
 import { memo, type Ctx } from './ctx.ts'
 import { cleanImage } from './pools.ts'
 import { SKR_MINT, WRAPPED_SOL_MINT, fetchWalletTokens, isSolanaAddress, rpcCall } from './solana.ts'
-import type { UpstreamResult } from './upstream.ts'
+import { stateOf, type UpstreamResult } from './upstream.ts'
 import { HttpError, addressFromId, num, round, shortAddress, withDeadline } from './util.ts'
 
 type Json = Record<string, any>
@@ -49,14 +49,40 @@ function holdingOf(base: Omit<WalletHolding, 'exitSharePct' | 'flags'>): WalletH
   return { ...base, exitSharePct, flags: flagsFor({ ...base, exitSharePct }) }
 }
 
+function pnlOf(res: UpstreamResult<Json>): WalletAuditResponse['pnl'] {
+  if (!res.ok) return null
+  const a: Json = res.data?.data?.attributes ?? {}
+  const stats: Json[] = Array.isArray(a.token_stats) ? a.token_stats : []
+  const tokens: WalletPnlToken[] = stats.slice(0, 20).map((row) => ({
+    mint: String(row.address ?? row.token_address ?? addressFromId(row.id) ?? ''),
+    symbol: String(row.symbol ?? '').trim() || '???',
+    realizedPnlUsd: num(row.realized_pnl_usd),
+    unrealizedPnlUsd: num(row.unrealized_pnl_usd),
+    buyUsd: num(row.total_buy_usd),
+    sellUsd: num(row.total_sell_usd),
+  }))
+  return { realizedUsd: num(a.total_realized_pnl_usd), unrealizedUsd: num(a.total_unrealized_pnl_usd), tokensTraded: num(a.total_tokens), tokens }
+}
+
+interface CoinGeckoAudit {
+  /** Null when the balances did not come back: the audit then falls back to Solana RPC. */
+  audit: WalletAuditResponse | null
+  pnl: WalletAuditResponse['pnl']
+  balancesState: SourceState
+  pnlState: SourceState
+}
+
 /** Analyst plan: CoinGecko's wallet endpoints return priced balances and realised PnL directly. */
-async function fromCoinGecko(ctx: Ctx, wallet: string): Promise<WalletAuditResponse | null> {
+async function fromCoinGecko(ctx: Ctx, wallet: string): Promise<CoinGeckoAudit> {
   const [balRes, pnlRes] = await Promise.all([
     ctx.cg.get<Json>(`/onchain/wallets/${wallet}/balances`, { ttl: 60, analystOnly: true, query: { networks: 'solana', per_page: 100 } }),
     // An audit is asked for deliberately and the trading record is half of it: worth a longer wait than a scan's optional sources.
     withDeadline(ctx.cg.get<Json>(`/onchain/wallets/${wallet}/pnl`, { ttl: 300, analystOnly: true, query: { networks: 'solana', per_page: 50 } }), Math.max(ctx.sourceTimeoutMs, PNL_DEADLINE_MS), FAILED),
   ])
-  if (!balRes.ok) return null
+  // "Not on this plan" and "did not answer this time" are different stories for the app to tell.
+  const pnl = pnlOf(pnlRes)
+  const states = { balancesState: stateOf(balRes), pnlState: stateOf(pnlRes) }
+  if (!balRes.ok) return { audit: null, pnl, ...states }
   const rows: Json[] = Array.isArray(balRes.data?.data?.attributes?.balances) ? balRes.data.data.attributes.balances : []
   const holdings: WalletHolding[] = []
   for (const row of rows) {
@@ -99,21 +125,7 @@ async function fromCoinGecko(ctx: Ctx, wallet: string): Promise<WalletAuditRespo
     }
   }
 
-  let pnl: WalletAuditResponse['pnl'] = null
-  if (pnlRes.ok) {
-    const a: Json = pnlRes.data?.data?.attributes ?? {}
-    const stats: Json[] = Array.isArray(a.token_stats) ? a.token_stats : []
-    const tokens: WalletPnlToken[] = stats.slice(0, 20).map((row) => ({
-      mint: String(row.address ?? row.token_address ?? addressFromId(row.id) ?? ''),
-      symbol: String(row.symbol ?? '').trim() || '???',
-      realizedPnlUsd: num(row.realized_pnl_usd),
-      unrealizedPnlUsd: num(row.unrealized_pnl_usd),
-      buyUsd: num(row.total_buy_usd),
-      sellUsd: num(row.total_sell_usd),
-    }))
-    pnl = { realizedUsd: num(a.total_realized_pnl_usd), unrealizedUsd: num(a.total_unrealized_pnl_usd), tokensTraded: num(a.total_tokens), tokens }
-  }
-  return finalize(wallet, ctx.cg.tier, 'coingecko', holdings, pnl)
+  return { audit: finalize(wallet, ctx.cg.tier, 'coingecko', holdings, pnl), pnl, ...states }
 }
 
 /** Demo plan: read balances from Solana directly, then price them with CoinGecko's multi-token endpoint. */
@@ -195,10 +207,15 @@ async function fromRpc(ctx: Ctx, wallet: string): Promise<WalletAuditResponse> {
 
 export async function buildWalletAudit(ctx: Ctx, wallet: string): Promise<WalletAuditResponse> {
   if (!isSolanaAddress(wallet)) throw new HttpError(400, 'Not a valid Solana wallet address', 'bad_wallet')
-  return memo(`audit:${wallet}`, 20_000, async () => (await fromCoinGecko(ctx, wallet)) ?? (await fromRpc(ctx, wallet)))
+  return memo(`audit:${wallet}`, 20_000, async () => {
+    const cg = await fromCoinGecko(ctx, wallet)
+    // Balances from the chain still carry CoinGecko's trading record when that call answered.
+    const audit = cg.audit ?? { ...(await fromRpc(ctx, wallet)), pnl: cg.pnl }
+    return { ...audit, balancesState: cg.balancesState, pnlState: cg.pnlState }
+  })
 }
 
-/** SKR balance straight from the chain — used for the SKR holder perk. */
+/** SKR balance straight from the chain — used for the SKR holder perk. Only real answers are cached. */
 export async function fetchSkrBalance(ctx: Ctx, wallet: string): Promise<number> {
   return memo(`skr:${wallet}`, 120_000, async () => {
     const res = await rpcCall<{ value: Array<{ account: { data: { parsed: { info: { tokenAmount: { uiAmount: number | null } } } } } }> }>(
@@ -208,7 +225,8 @@ export async function fetchSkrBalance(ctx: Ctx, wallet: string): Promise<number>
       [wallet, { mint: SKR_MINT }, { encoding: 'jsonParsed', commitment: 'confirmed' }],
       { cluster: 'mainnet', timeoutMs: 5000 },
     )
-    if ('error' in res || !Array.isArray(res.result?.value)) return 0
+    // An unreadable balance is an error, not zero: holders must not lose their perk to an RPC hiccup.
+    if ('error' in res || !Array.isArray(res.result?.value)) throw new HttpError(503, 'Could not verify your SKR balance right now. Try again shortly.', 'skr_unverified')
     return res.result.value.reduce((sum, row) => sum + (row?.account?.data?.parsed?.info?.tokenAmount?.uiAmount ?? 0), 0)
   })
 }

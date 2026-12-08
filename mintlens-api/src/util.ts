@@ -30,24 +30,55 @@ export function addressFromId(id: unknown): string | null {
   return idx >= 0 ? id.slice(idx + 1) : id
 }
 
+/** Units from the largest down; the last one is plain dollars. */
+const USD_UNITS: Array<[number, string]> = [
+  [1e12, 'T'],
+  [1e9, 'B'],
+  [1e6, 'M'],
+  [1e3, 'K'],
+  [1, ''],
+]
+
+/** Two decimals under 10 (and always for plain dollars), one from 10 up: $9.99K, $10.0K, $999.50. */
+function unitText(scaled: number, dollars: boolean): string {
+  const two = scaled.toFixed(2)
+  return dollars || Number(two) < 10 ? two : scaled.toFixed(1)
+}
+
 export function fmtUsd(value: number | null): string {
-  if (value === null) return '—'
+  if (value === null || !Number.isFinite(value)) return '—'
   const abs = Math.abs(value)
-  if (abs >= 1e9) return `$${(value / 1e9).toFixed(abs >= 1e10 ? 1 : 2)}B`
-  if (abs >= 1e6) return `$${(value / 1e6).toFixed(abs >= 1e7 ? 1 : 2)}M`
-  if (abs >= 1e3) return `$${(value / 1e3).toFixed(abs >= 1e4 ? 1 : 2)}K`
-  if (abs >= 0.01) return `$${value.toFixed(2)}`
   // Below a cent an amount is nothing: a drained pool reports a reserve like 7.9e-7.
-  return '$0'
+  if (abs < 0.01) return '$0'
+  const sign = value < 0 ? '-' : ''
+  let unit = USD_UNITS.findIndex(([size]) => abs >= size)
+  if (unit < 0) unit = USD_UNITS.length - 1
+  let text = unitText(abs / USD_UNITS[unit][0], USD_UNITS[unit][1] === '')
+  // Rounding can carry into the next unit: $999,960 is $1.00M, never $1000.0K.
+  if (Number(text) >= 1000 && unit > 0) {
+    unit -= 1
+    text = unitText(abs / USD_UNITS[unit][0], false)
+  }
+  return `${sign}$${text}${USD_UNITS[unit][1]}`
 }
 
 export function fmtPrice(value: number | null): string {
-  if (value === null) return '—'
+  if (value === null || !Number.isFinite(value)) return '—'
+  const sign = value < 0 ? '-' : ''
   const abs = Math.abs(value)
-  if (abs >= 1000) return `$${value.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
-  if (abs >= 1) return `$${value.toFixed(2)}`
   if (abs === 0) return '$0'
-  return `$${value.toPrecision(4)}`
+  if (abs < 1) {
+    // Four significant digits, written out in full: $0.0000004200, never $4.200e-7.
+    const decimals = 3 - Math.floor(Math.log10(abs))
+    // Past 20 decimals a written-out price is unreadable (and toFixed's range ends): keep the exponent there.
+    if (decimals > 20) return `${sign}$${abs.toPrecision(4)}`
+    const text = abs.toFixed(decimals)
+    // $0.99999 rounds to a whole dollar: show it the way dollars are shown.
+    if (Number(text) < 1) return `${sign}$${text}`
+  }
+  const cents = abs.toFixed(2)
+  if (Number(cents) < 1000) return `${sign}$${cents}`
+  return `${sign}$${abs.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
 }
 
 export function fmtAge(hours: number | null): string {
@@ -101,9 +132,36 @@ export class HttpError extends Error {
   }
 }
 
+/** Reads at most `maxBytes` of a request body: a larger one is refused without being read into memory. */
+async function readCapped(request: Request, maxBytes: number): Promise<string> {
+  const tooLarge = () => new HttpError(413, 'Request body too large', 'body_too_large')
+  const declared = Number(request.headers.get('Content-Length'))
+  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge()
+  if (!request.body) return ''
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      throw tooLarge()
+    }
+    chunks.push(value)
+  }
+  const bytes = new Uint8Array(size)
+  let offset = 0
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(bytes)
+}
+
 export async function readJsonBody<T = Record<string, unknown>>(request: Request, maxBytes = 64_000): Promise<T> {
-  const text = await request.text()
-  if (text.length > maxBytes) throw new HttpError(413, 'Request body too large', 'body_too_large')
+  const text = await readCapped(request, maxBytes)
   try {
     const parsed = JSON.parse(text) as T
     if (parsed === null || typeof parsed !== 'object') throw new Error('not an object')
@@ -128,6 +186,15 @@ export function withDeadline<T>(work: Promise<T>, ms: number, fallback: T): Prom
       },
     )
   })
+}
+
+/** Compares two strings without an early exit, so the time taken says nothing about where they differ. */
+export function timingSafeEqual(a: string, b: string): boolean {
+  const x = new TextEncoder().encode(a)
+  const y = new TextEncoder().encode(b)
+  let diff = x.length ^ y.length
+  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0)
+  return diff === 0
 }
 
 export function randomId(bytes = 9): string {

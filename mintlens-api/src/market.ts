@@ -6,14 +6,15 @@ import {
   type RwaDetailResponse,
   type RwaSolanaToken,
   type RwaVenue,
+  type SearchAddressMatch,
   type SearchHit,
   type SearchResponse,
   type SkrSpotlight,
 } from './contract.ts'
 import type { Ctx } from './ctx.ts'
 import { cleanImage, dedupeByToken, parsePools, toPoolCard, type PoolView } from './pools.ts'
-import { SKR_MINT, isSolanaAddress } from './solana.ts'
-import type { UpstreamResult } from './upstream.ts'
+import { SKR_MINT, USDC_MINT, WRAPPED_SOL_MINT, isSolanaAddress } from './solana.ts'
+import { stateOf, type UpstreamResult } from './upstream.ts'
 import { HttpError, num, round, shortAddress, withDeadline } from './util.ts'
 
 type Json = Record<string, any>
@@ -127,7 +128,8 @@ export async function buildRadar(ctx: Ctx, duration: RadarDuration): Promise<Rad
     withDeadline(loadSkrSpotlight(ctx), ctx.sourceTimeoutMs, null),
   ])
 
-  if (!trendingRes.ok && !freshRes.ok && !stocksRes.ok && !skr) {
+  // Without either pool list the radar has nothing to show: a retryable error beats two empty lists.
+  if (!trendingRes.ok && !freshRes.ok) {
     const limited = [trendingRes, freshRes].some((r) => !r.ok && r.state === 'rate_limited')
     throw new HttpError(503, limited ? 'CoinGecko rate limit reached. Try again in a minute.' : 'CoinGecko data is temporarily unavailable. Try again shortly.', limited ? 'rate_limited' : 'upstream_unavailable')
   }
@@ -141,6 +143,7 @@ export async function buildRadar(ctx: Ctx, duration: RadarDuration): Promise<Rad
     trending: cardsOf(trendingRes, 20),
     fresh: cardsOf(freshRes, 20),
     vetted: vettedRes.ok ? cardsOf(vettedRes, 20) : null,
+    vettedState: stateOf(vettedRes),
     skr,
     stocks,
     attribution: ATTRIBUTION,
@@ -260,6 +263,7 @@ export async function buildRwaDetail(ctx: Ctx, id: string): Promise<RwaDetailRes
     solanaTokens,
     otherChains,
     venues,
+    venuesState: stateOf(tickersRes),
     tier: cg.tier,
     attribution: ATTRIBUTION,
   }
@@ -269,63 +273,131 @@ function hitOf(pool: PoolView, useQuote: boolean): SearchHit | null {
   const ref = useQuote ? pool.quote : pool.base
   const mint = useQuote ? pool.quoteAddress : pool.baseAddress
   if (!mint) return null
+  const verified = ref?.coingeckoCoinId != null
   return {
     mint,
     symbol: ref?.symbol ?? '???',
     name: ref?.name ?? 'Unknown token',
     imageUrl: ref?.imageUrl ?? null,
     priceUsd: useQuote ? num(pool.attrs.quote_token_price_usd) : num(pool.attrs.base_token_price_usd),
-    liquidityUsd: pool.reserveUsd,
+    // One pool's reserve is not a token's liquidity; for an unlisted token it is often the only big number
+    // a copycat has, so it is not shown at all.
+    liquidityUsd: verified ? pool.reserveUsd : null,
     volume24hUsd: num(pool.attrs.volume_usd?.h24),
     change24hPct: useQuote ? null : num(pool.attrs.price_change_percentage?.h24),
     topPool: pool.address,
     dex: pool.dex,
+    verified,
   }
+}
+
+/** Quote currencies: a pool address opens the token traded against them, unless both sides are one. */
+const QUOTE_MINTS = new Set([
+  WRAPPED_SOL_MINT,
+  USDC_MINT,
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
+  '2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo', // PYUSD
+  'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn', // JitoSOL
+  'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So', // mSOL
+])
+
+/** The side of a pool someone sharing it means: not the quote currency, unless both sides are one (then the base). */
+function opensQuoteSide(pool: PoolView): boolean {
+  return QUOTE_MINTS.has(pool.baseAddress ?? '') && !QUOTE_MINTS.has(pool.quoteAddress ?? '')
+}
+
+/**
+ * Resolves a pool address (what DexScreener-style links share) to the token it trades, so a pasted pool
+ * still leads to a scan. Null when the address is not a Solana pool CoinGecko knows.
+ */
+export async function poolTokenOf(ctx: Ctx, address: string): Promise<SearchHit | null> {
+  if (!isSolanaAddress(address)) return null
+  const res = await ctx.cg.get<Json>(`${NET}/pools/${address}`, { ttl: 300, query: { include: INCLUDE } })
+  if (!res.ok || !res.data?.data || typeof res.data.data !== 'object') return null
+  const pool = parsePools({ data: [res.data.data], included: res.data.included })[0]
+  return pool && pool.address === address ? hitOf(pool, opensQuoteSide(pool)) : null
+}
+
+/** A pool's 24h volume, capped at a plausible turnover of its reserve (as the X-Ray ranks pools). */
+function hitWeight(pool: PoolView): number {
+  return Math.min(num(pool.attrs.volume_usd?.h24) ?? 0, 4 * (pool.reserveUsd ?? 0))
+}
+
+/** Address-shaped, in any case. Base58 has no 0, O, I or l, but a lowercased link can hold an l. */
+const ADDRESS_SHAPE = /^[1-9A-Za-z]{32,44}$/
+
+/**
+ * A token or pool address, matched exactly first, then ignoring case: share links from some sites (DexScreener)
+ * lowercase the address, and CoinGecko's search ignores case, so the real one is in the results. A string that
+ * resolves to nothing is echoed back only when it looks like a real pasted address (valid and mixed case).
+ */
+async function addressSearch(ctx: Ctx, query: string, pools: PoolView[]): Promise<SearchResponse> {
+  const answer = (hit: SearchHit, addressMatch: SearchAddressMatch): SearchResponse => ({ query, hits: [hit], addressMatch, attribution: ATTRIBUTION })
+  const lower = query.toLowerCase()
+  for (const exact of [true, false]) {
+    const same = (address: string | null | undefined) => !!address && (exact ? address === query : address.toLowerCase() === lower)
+    // A token mint: that token, from its busiest pool in the results, whichever side of it the token is on.
+    const holding = pools.filter((pool) => same(pool.baseAddress) || same(pool.quoteAddress))
+    if (holding.length > 0) {
+      const pool = holding.reduce((a, b) => (hitWeight(b) > hitWeight(a) ? b : a))
+      const hit = hitOf(pool, !same(pool.baseAddress))
+      if (hit) return answer(hit, { kind: 'token', mint: hit.mint })
+    }
+    // A pool address: the token that pool trades.
+    const pool = pools.find((p) => same(p.address))
+    const hit = pool ? hitOf(pool, opensQuoteSide(pool)) : null
+    if (pool && hit) return answer(hit, { kind: 'pool', mint: hit.mint, pool: pool.address })
+  }
+  if (!isSolanaAddress(query)) return { query, hits: [], attribution: ATTRIBUTION }
+  // Search does not always index pool addresses: look the address up as a pool before giving up.
+  const viaPool = await poolTokenOf(ctx, query).catch(() => null)
+  if (viaPool) return answer(viaPool, { kind: 'pool', mint: viaPool.mint, pool: viaPool.topPool })
+  // A valid address CoinGecko does not know yet: the X-Ray can still try it. An all-lowercase (or all-uppercase)
+  // string is a mangled link, and scanning it would only show "no data".
+  if (!/[a-z]/.test(query) || !/[A-Z]/.test(query)) return { query, hits: [], attribution: ATTRIBUTION }
+  const pasted: SearchHit = { mint: query, symbol: shortAddress(query), name: 'Token address', imageUrl: null, priceUsd: null, liquidityUsd: null, volume24hUsd: null, change24hPct: null, topPool: '', dex: '', verified: false }
+  return { query, hits: [pasted], attribution: ATTRIBUTION }
 }
 
 export async function buildSearch(ctx: Ctx, rawQuery: string): Promise<SearchResponse> {
   const query = rawQuery.trim().slice(0, 80)
   if (query.length < 2) throw new HttpError(400, 'Search needs at least 2 characters', 'bad_query')
-  const isAddress = isSolanaAddress(query)
 
   const res = await ctx.cg.get<Json>('/onchain/search/pools', { ttl: 60, query: { query, network: 'solana', include: INCLUDE, page: 1 } })
+  // An empty list is an answer; a failed call is not. Say so instead of showing "no results".
   if (!res.ok && res.state === 'rate_limited') throw new HttpError(503, 'CoinGecko rate limit reached. Try again in a minute.', 'rate_limited')
+  if (!res.ok && res.state === 'unavailable') throw new HttpError(503, 'Search is temporarily unavailable. Try again shortly.', 'upstream_unavailable')
 
   const pools = res.ok ? parsePools(res.data) : []
-  const best = new Map<string, SearchHit>()
+  if (ADDRESS_SHAPE.test(query)) return addressSearch(ctx, query, pools)
+  // One hit per token, taken from its busiest pool in the results.
+  const best = new Map<string, { hit: SearchHit; weight: number }>()
   const order: string[] = []
-  const consider = (hit: SearchHit | null) => {
+  const consider = (pool: PoolView, useQuote: boolean) => {
+    const hit = hitOf(pool, useQuote)
     if (!hit) return
+    const weight = hitWeight(pool)
     const prev = best.get(hit.mint)
     if (!prev) {
-      best.set(hit.mint, hit)
+      best.set(hit.mint, { hit, weight })
       order.push(hit.mint)
-    } else if ((hit.liquidityUsd ?? 0) > (prev.liquidityUsd ?? 0)) {
-      best.set(hit.mint, hit)
+    } else if (weight > prev.weight) {
+      best.set(hit.mint, { hit, weight })
     }
   }
   const needle = query.toLowerCase()
   for (const pool of pools) {
-    if (isAddress) {
-      // An address search should surface that exact token, whichever side of the pool it is on.
-      if (pool.baseAddress === query) consider(hitOf(pool, false))
-      else if (pool.quoteAddress === query) consider(hitOf(pool, true))
-      else if (pool.address === query) consider(hitOf(pool, false))
-      continue
-    }
-    consider(hitOf(pool, false))
+    consider(pool, false)
     // "SOL", "USDC" and friends mostly appear as the quote side.
     const q = pool.quote
-    if (q && (q.symbol.toLowerCase() === needle || q.name.toLowerCase() === needle)) consider(hitOf(pool, true))
+    if (q && (q.symbol.toLowerCase() === needle || q.name.toLowerCase() === needle)) consider(pool, true)
   }
 
-  let hits = order.map((mint) => best.get(mint) as SearchHit)
-  if (!isAddress) {
-    const rank = (h: SearchHit) => (h.symbol.toLowerCase() === needle ? 2 : h.symbol.toLowerCase().startsWith(needle) || h.name.toLowerCase().startsWith(needle) ? 1 : 0)
-    hits = hits.sort((a, b) => rank(b) - rank(a) || (b.liquidityUsd ?? 0) - (a.liquidityUsd ?? 0))
-  }
-  if (isAddress && hits.length === 0) {
-    hits = [{ mint: query, symbol: shortAddress(query), name: 'Token address', imageUrl: null, priceUsd: null, liquidityUsd: null, volume24hUsd: null, change24hPct: null, topPool: '', dex: '' }]
-  }
+  // Copycats reuse the ticker and often outbid the real token on reported liquidity. A CoinGecko listing
+  // is what tells them apart, so listed tokens come first, then the closest ticker match, then volume.
+  const match = (h: SearchHit) => (h.symbol.toLowerCase() === needle ? 2 : h.symbol.toLowerCase().startsWith(needle) || h.name.toLowerCase().startsWith(needle) ? 1 : 0)
+  const hits = order
+    .map((mint) => (best.get(mint) as { hit: SearchHit }).hit)
+    .sort((a, b) => Number(b.verified) - Number(a.verified) || match(b) - match(a) || (b.volume24hUsd ?? 0) - (a.volume24hUsd ?? 0))
   return { query, hits: hits.slice(0, 20), attribution: ATTRIBUTION }
 }

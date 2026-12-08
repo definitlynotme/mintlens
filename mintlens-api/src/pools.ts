@@ -175,8 +175,11 @@ export function quickRisk(pool: PoolView): { level: QuickRiskLevel; reasons: str
       bump('warn')
     }
   }
-  if (fdv !== null && liq !== null && liq > 0 && fdv / liq >= 500) {
-    reasons.push(`FDV ${Math.round(fdv / liq)}× liquidity`)
+  // Same guard as the full scan: a listed token, or one with real depth, is not flagged for its valuation.
+  const listed = pool.base?.coingeckoCoinId != null
+  if (!listed && fdv !== null && liq !== null && liq > 0 && liq < 250_000 && fdv / liq >= 500) {
+    const ratio = fdv / liq
+    reasons.push(ratio >= 10_000 ? 'FDV over 10,000× liquidity' : `FDV ${Math.round(ratio).toLocaleString('en-US')}× liquidity`)
     bump('warn')
   }
   const h1 = num(pool.attrs.price_change_percentage?.h1)

@@ -32,6 +32,25 @@ const NOT_TRACKED: UpstreamResult<Json> = { ok: false, state: 'not_tracked', sta
 const QUICK_ANSWER_MS = 1500
 /** How long a DEX is remembered as having no liquidity-event feed before CoinGecko is asked again. */
 const NOT_TRACKED_MS = 6 * 3_600_000
+/** CoinGecko lists a token's pools one page at a time; a full page means there may be older pools it did not show. */
+const POOL_PAGE_SIZE = 20
+/** CoinGecko returns the latest this-many liquidity events of a pool. */
+const LIQUIDITY_EVENT_PAGE = 50
+/**
+ * A pool claiming more than this multiple of the token's whole liquidity (and more than the floor) is
+ * mispriced: CoinGecko reports billion-dollar reserves for some pools whose other token has a broken price.
+ * The floor keeps a pool that has just been drained, whose reserve figure lags behind, recognisable.
+ */
+const SANE_RESERVE_MULTIPLE = 3
+const SANE_RESERVE_FLOOR_USD = 1_000_000
+/** Token accounts owned by these hold AMM reserves, not a holder's position. */
+const POOL_AUTHORITIES = [
+  '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1', // Raydium AMM v4
+  'GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL', // Raydium CPMM
+]
+/** Holder growth on a token younger than this, or from a tiny base, is launch noise rather than a trend. */
+const TREND_MIN_AGE_HOURS = 8 * 24
+const TREND_MIN_START = 100
 
 function yesNo(value: unknown): boolean | null {
   if (value === true || value === 'yes' || value === 'true') return true
@@ -43,10 +62,28 @@ function isTransient(result: UpstreamResult<unknown>): boolean {
   return !result.ok && (result.state === 'rate_limited' || result.state === 'unavailable')
 }
 
-/** Deepest pool where the token is the base asset; falls back to the deepest pool overall. */
-export function pickTopPool(pools: PoolView[], mint: string): PoolView | null {
-  const byDepth = [...pools].sort((a, b) => (b.reserveUsd ?? 0) - (a.reserveUsd ?? 0))
-  return byDepth.find((p) => isBaseOf(p, mint)) ?? byDepth[0] ?? null
+const volume24h = (pool: PoolView): number => num(pool.attrs.volume_usd?.h24) ?? 0
+
+/** More daily volume than this many times a pool's reserve is churn, not depth. */
+const MAX_DAILY_TURNOVER = 4
+
+/**
+ * How much a pool counts: its 24h volume, capped at a plausible turnover of its reserve. A huge reserve
+ * nobody trades against (a mispriced pool) counts for little, and so does a tiny pool with churned volume.
+ */
+const poolWeight = (pool: PoolView): number => Math.min(volume24h(pool), MAX_DAILY_TURNOVER * (pool.reserveUsd ?? 0))
+
+/** The token's pools, most relevant first, leaving out pools that claim more liquidity than the token has. */
+export function rankPools(pools: PoolView[], tokenReserveUsd: number | null = null): PoolView[] {
+  const bound = tokenReserveUsd !== null && tokenReserveUsd > 0 ? Math.max(SANE_RESERVE_MULTIPLE * tokenReserveUsd, SANE_RESERVE_FLOOR_USD) : Infinity
+  const sane = pools.filter((p) => (p.reserveUsd ?? 0) <= bound)
+  return [...(sane.length > 0 ? sane : pools)].sort((a, b) => poolWeight(b) - poolWeight(a) || (b.reserveUsd ?? 0) - (a.reserveUsd ?? 0))
+}
+
+/** The main pool: the most relevant one where the token is the base asset, else the most relevant pool overall. */
+export function pickTopPool(pools: PoolView[], mint: string, tokenReserveUsd: number | null = null): PoolView | null {
+  const ranked = rankPools(pools, tokenReserveUsd)
+  return ranked.find((p) => isBaseOf(p, mint)) ?? ranked[0] ?? null
 }
 
 export async function loadPools(ctx: Ctx, mint: string): Promise<{ result: UpstreamResult<Json>; pools: PoolView[] }> {
@@ -68,7 +105,9 @@ function buildIdentity(mint: string, t: Json | null, i: Json | null, onchain: Mi
     decimals: num(t?.decimals) ?? num(i?.decimals) ?? onchain?.decimals ?? null,
     imageUrl: cleanImage(i?.image_url) ?? cleanImage(t?.image_url),
     coingeckoCoinId: coinId,
-    verified: i?.gt_verified === true || coinId !== null,
+    // "Verified" is what the app shows as "Listed on CoinGecko"; GeckoTerminal's own badge is reported apart.
+    verified: coinId !== null,
+    gtVerified: i?.gt_verified === true,
     description,
     websites,
     twitter: typeof i?.twitter_handle === 'string' && i.twitter_handle ? i.twitter_handle : null,
@@ -80,8 +119,7 @@ function buildIdentity(mint: string, t: Json | null, i: Json | null, onchain: Mi
 
 function buildMarket(mint: string, t: Json | null, pools: PoolView[], top: PoolView | null): MarketSummary {
   const change = top && isBaseOf(top, mint) ? (top.attrs.price_change_percentage ?? {}) : {}
-  const poolLiquidity = pools.reduce((sum, p) => sum + (p.reserveUsd ?? 0), 0)
-  const poolVolume = pools.reduce((sum, p) => sum + (num(p.attrs.volume_usd?.h24) ?? 0), 0)
+  const poolVolume = pools.reduce((sum, p) => sum + volume24h(p), 0)
   const ages = pools.map((p) => p.ageHours).filter((a): a is number => a !== null)
   const topPrice = top ? (isBaseOf(top, mint) ? num(top.attrs.base_token_price_usd) : num(top.attrs.quote_token_price_usd)) : null
   return {
@@ -90,14 +128,17 @@ function buildMarket(mint: string, t: Json | null, pools: PoolView[], top: PoolV
     fdvUsd: num(t?.fdv_usd) ?? (top && isBaseOf(top, mint) ? num(top.attrs.fdv_usd) : null),
     marketCapUsd: num(t?.market_cap_usd),
     volume24hUsd: num(t?.volume_usd?.h24) ?? (pools.length > 0 ? poolVolume : null),
-    liquidityUsd: num(t?.total_reserve_in_usd) ?? (pools.length > 0 ? poolLiquidity : null),
+    // The token's own figure only. A sum of pool reserves counts both sides of every pool, mispriced ones included.
+    liquidityUsd: num(t?.total_reserve_in_usd),
     poolCount: pools.length,
     oldestPoolAgeHours: ages.length > 0 ? Math.max(...ages) : null,
+    oldestPoolAgeIsLowerBound: pools.length >= POOL_PAGE_SIZE,
   }
 }
 
-function buildFlow(pools: PoolView[], mint: string): FlowSummary {
-  const active = [...pools].sort((a, b) => (b.reserveUsd ?? 0) - (a.reserveUsd ?? 0)).slice(0, 10)
+/** Sells as a share of trades, counted only with real trading behind it. */
+function buildFlow(ranked: PoolView[], mint: string, liquidityUsd: number | null): FlowSummary {
+  const active = ranked.slice(0, 10)
   const flow: FlowSummary = {
     m5: aggregateFlow(active, mint, 'm5'),
     h1: aggregateFlow(active, mint, 'h1'),
@@ -106,9 +147,12 @@ function buildFlow(pools: PoolView[], mint: string): FlowSummary {
     sellPressure: null,
     sellPressureWindow: null,
   }
+  // Enough volume for the token's size, and enough different sellers that a handful of wallets cannot set it.
+  const minVolumeUsd = Math.max(1_000, (liquidityUsd ?? 0) * 0.001)
   const pick = (w: 'h1' | 'h24', min: number) => {
     const f = flow[w]
     if (!f || f.buys + f.sells < min) return false
+    if (f.volumeUsd === null || f.volumeUsd < minVolumeUsd || f.sellers < 10) return false
     flow.sellPressure = round(f.sells / (f.buys + f.sells), 3)
     flow.sellPressureWindow = w
     return true
@@ -123,7 +167,8 @@ function buildSecurity(i: Json | null, top: PoolView | null, onchain: MintOnchai
   const rpcMint = onchain ? onchain.mintAuthority !== null : null
   const rpcFreeze = onchain ? onchain.freezeAuthority !== null : null
   const details = i?.gt_score_details
-  const lp = i?.launchpad_details
+  const lp = i?.launchpad_details && typeof i.launchpad_details === 'object' ? i.launchpad_details : null
+  const graduationPct = lp ? num(lp.graduation_percentage) : null
   let onchainVerified: boolean | null = null
   if (onchain) {
     onchainVerified = (cgMint === null || cgMint === rpcMint) && (cgFreeze === null || cgFreeze === rpcFreeze)
@@ -143,10 +188,16 @@ function buildSecurity(i: Json | null, top: PoolView | null, onchain: MintOnchai
     developerAddress: typeof i?.developer_address === 'string' && i.developer_address ? i.developer_address : null,
     developerHoldingPct: num(i?.developer_holding_percentage),
     communitySusReports: top ? num(top.attrs.community_sus_report) : null,
-    launchpad: lp && typeof lp === 'object' && (lp.completed !== undefined || lp.graduation_percentage !== undefined)
-      ? { graduated: lp.completed === true, graduationPct: num(lp.graduation_percentage) }
-      : null,
+    // CoinGecko sends an empty launchpad block for tokens that never had a bonding curve.
+    launchpad: lp && (lp.completed === true || graduationPct !== null) ? { graduated: lp.completed === true, graduationPct } : null,
   }
+}
+
+/** CoinGecko's top-holder rows, if it has any for the token. */
+function holderTable(res: UpstreamResult<Json>): Json[] {
+  if (!res.ok) return []
+  const rows = res.data?.data?.attributes?.holders
+  return Array.isArray(rows) ? rows : []
 }
 
 function buildHolders(
@@ -155,6 +206,8 @@ function buildHolders(
   chartRes: UpstreamResult<Json>,
   largest: LargestAccount[] | null,
   supplyUi: number | null,
+  pools: PoolView[],
+  tokenAgeHours: number | null,
 ): HoldersSummary {
   const h = i?.holders
   const dist = h?.distribution_percentage
@@ -162,12 +215,14 @@ function buildHolders(
   const distribution = dist && top10 !== null
     ? { top10, r11to20: num(dist['11_20']) ?? 0, r21to40: num(dist['21_40']) ?? 0, rest: num(dist.rest) ?? 0 }
     : null
+  const sumTop10 = (rows: HolderRow[]) => round(rows.slice(0, 10).reduce((s, r) => s + r.percentage, 0), 2)
 
   let topHolders: HolderRow[] = []
   let topHoldersSource: HoldersSummary['topHoldersSource'] = null
-  if (holdersRes.ok) {
-    const rows: Json[] = Array.isArray(holdersRes.data?.data?.attributes?.holders) ? holdersRes.data.data.attributes.holders : []
-    topHolders = rows.slice(0, 20).map((row, idx) => ({
+  let tableTop10: number | null = null
+  const table = holderTable(holdersRes)
+  if (table.length > 0) {
+    topHolders = table.slice(0, 20).map((row, idx) => ({
       rank: num(row.rank) ?? idx + 1,
       address: String(row.address ?? ''),
       label: typeof row.label === 'string' && row.label ? row.label : null,
@@ -176,19 +231,28 @@ function buildHolders(
       realizedPnlUsd: num(row.realized_pnl_usd),
       unrealizedPnlUsd: num(row.unrealized_pnl_usd),
     }))
-    if (topHolders.length > 0) topHoldersSource = 'coingecko'
-  }
-  if (topHolders.length === 0 && largest && supplyUi && supplyUi > 0) {
-    topHolders = largest.slice(0, 20).map((row, idx) => ({
+    topHoldersSource = 'coingecko'
+    // A table shorter than ten rows is every holder there is: its sum is the top-10 share.
+    tableTop10 = sumTop10(topHolders)
+  } else if (largest && supplyUi && supplyUi > 0) {
+    // The chain's largest token accounts include the pools' own vaults. Those hold liquidity, not a
+    // holder's position, so accounts owned by a listed pool (or an AMM's vault authority) are left out.
+    const reserves = new Set([...pools.map((p) => p.address), ...POOL_AUTHORITIES])
+    const owned = largest.filter((row) => row.owner === null || !reserves.has(row.owner))
+    topHolders = owned.slice(0, 20).map((row, idx) => ({
       rank: idx + 1,
-      address: row.address,
+      address: row.owner ?? row.address,
       label: null,
       percentage: round((row.uiAmount / supplyUi) * 100, 4),
       valueUsd: null,
       realizedPnlUsd: null,
       unrealizedPnlUsd: null,
     }))
-    if (topHolders.length > 0) topHoldersSource = 'solana-rpc'
+    if (topHolders.length > 0) {
+      topHoldersSource = 'solana-rpc'
+      // Without the owners the pool vaults cannot be told apart and the share would be overstated.
+      if (largest.every((row) => row.owner !== null)) tableTop10 = sumTop10(topHolders)
+    }
   }
 
   let trend: HoldersSummary['trend'] = []
@@ -201,14 +265,15 @@ function buildHolders(
   }
   const first = trend[0]?.count
   const last = trend[trend.length - 1]?.count
-  const trendChangePct = trend.length >= 2 && first > 0 ? round(((last - first) / first) * 100, 2) : null
+  // A launch going from 3 holders to 3,000 is not a trend worth a percentage.
+  const meaningful = trend.length >= 2 && first >= TREND_MIN_START && tokenAgeHours !== null && tokenAgeHours >= TREND_MIN_AGE_HOURS
+  const trendChangePct = meaningful ? round(((last - first) / first) * 100, 2) : null
 
-  // Fall back to the on-chain top-10 share only when CoinGecko has not indexed holders.
-  const rpcTop10 = topHoldersSource === 'solana-rpc' ? round(topHolders.slice(0, 10).reduce((s, r) => s + r.percentage, 0), 2) : null
-
+  // A token with a pool has holders: a count of zero means "not indexed yet".
+  const count = num(h?.count)
   return {
-    count: num(h?.count),
-    top10Pct: top10 ?? (topHoldersSource === 'coingecko' && topHolders.length >= 10 ? round(topHolders.slice(0, 10).reduce((s, r) => s + r.percentage, 0), 2) : rpcTop10),
+    count: count !== null && count > 0 ? count : null,
+    top10Pct: top10 ?? tableTop10,
     distribution,
     topHolders,
     topHoldersSource,
@@ -223,22 +288,29 @@ function buildLiquidity(res: UpstreamResult<Json>, reserve: number | null, now: 
   const events: LiquidityEvent[] = []
   let addedUsd = 0
   let removedUsd = 0
+  let oldest = now
   for (const row of rows) {
     const a = row?.attributes
     const kind = a?.kind === 'add' || a?.kind === 'remove' ? (a.kind as 'add' | 'remove') : null
     const usd = num(a?.volume_in_usd)
     const at = typeof a?.block_timestamp === 'string' ? a.block_timestamp : null
     if (!kind || usd === null || !at) continue
-    const recent = now - Date.parse(at) <= 24 * 3_600_000
+    const time = Date.parse(at)
+    if (Number.isFinite(time)) oldest = Math.min(oldest, time)
+    const recent = now - time <= 24 * 3_600_000
     if (recent) {
       if (kind === 'add') addedUsd += usd
       else removedUsd += usd
     }
     events.push({ kind, usd: round(usd, 2), at, wallet: String(a.tx_from_address ?? ''), txHash: String(a.tx_hash ?? '') })
   }
+  // CoinGecko returns the latest 50 events. When all of them fall inside the last day, the totals cover
+  // only the stretch since the oldest one, and say so.
+  const windowHours = rows.length >= LIQUIDITY_EVENT_PAGE ? round(Math.min(24, (now - oldest) / 3_600_000), 1) : 24
   const net = Math.max(0, removedUsd - addedUsd)
+  // Net removal as a share of what the pool held before it: the reserve now, plus what left.
   const drainPct = reserve !== null && reserve + net > 0 ? round((net / (reserve + net)) * 100, 2) : null
-  return { events: events.slice(0, 20), addedUsd: round(addedUsd, 2), removedUsd: round(removedUsd, 2), drainPct }
+  return { events: events.slice(0, 20), addedUsd: round(addedUsd, 2), removedUsd: round(removedUsd, 2), drainPct, windowHours }
 }
 
 function buildTraders(res: UpstreamResult<Json>): TraderRow[] | null {
@@ -349,9 +421,10 @@ async function composeXRay(ctx: Ctx, mint: string): Promise<XRayResponse | null>
   // alongside the slower token-level sources instead of after them.
   const poolLevelWork = Promise.all([tokenWork, poolsWork]).then(async ([tokenAnswer, bundle]) => {
     const attributes: Json | null = tokenAnswer.ok ? (tokenAnswer.data?.data?.attributes ?? null) : null
-    const mainPool = pickTopPool(bundle.pools, mint)
+    const ranked = rankPools(bundle.pools, num(attributes?.total_reserve_in_usd))
+    const mainPool = ranked.find((p) => isBaseOf(p, mint)) ?? ranked[0] ?? null
     const marketNow = buildMarket(mint, attributes, bundle.pools, mainPool)
-    if (!mainPool) return { top: mainPool, market: marketNow, liqRes: FAILED, tradesRes: FAILED }
+    if (!mainPool) return { top: mainPool, ranked, market: marketNow, liqRes: FAILED, tradesRes: FAILED }
     const whaleFloor = Math.max(100, Math.min(10_000, (marketNow.liquidityUsd ?? 0) * 0.0005))
     // CoinGecko tracks LP adds and removes on some DEXes only (PumpSwap and Meteora DAMM v2 at the time of writing).
     // The list is learned from its answers rather than hardcoded, and a DEX without the feed is not asked again for a while.
@@ -359,18 +432,19 @@ async function composeXRay(ctx: Ctx, mint: string): Promise<XRayResponse | null>
     const [liqRes, tradesRes] = await Promise.all([
       recall<boolean>(liquidityFeedKey)
         ? Promise.resolve(NOT_TRACKED)
-        : optional(`${NET}/pools/${mainPool.address}/liquidity_events`, { ttl: 60, analystOnly: true, query: { per_page: 50 } }),
+        : optional(`${NET}/pools/${mainPool.address}/liquidity_events`, { ttl: 60, analystOnly: true, query: { per_page: LIQUIDITY_EVENT_PAGE } }),
       optional(`${NET}/pools/${mainPool.address}/trades`, { ttl: 30, query: { trade_volume_in_usd_greater_than: Math.round(whaleFloor) } }),
     ])
     if (!liqRes.ok && liqRes.state === 'not_tracked') remember(liquidityFeedKey, true, NOT_TRACKED_MS)
-    return { top: mainPool, market: marketNow, liqRes, tradesRes }
+    return { top: mainPool, ranked, market: marketNow, liqRes, tradesRes }
   })
 
   const holdersWork = optional(`${NET}/tokens/${mint}/top_holders`, { ttl: 180, analystOnly: true, query: { holders: 20, include_pnl_details: true } }, QUICK_ANSWER_MS)
-  // Without CoinGecko's holder table (Demo plan, or a slow answer) the largest accounts are read from the chain.
-  // On a Demo key that starts at once; after a slow answer it gets what is left of the scan's time budget.
+  // Without CoinGecko's holder table (Demo plan, a slow answer, or a table it has not built yet) the largest
+  // accounts are read from the chain. On a Demo key that starts at once; otherwise it gets what is left of the
+  // scan's time budget.
   const largestWork = holdersWork.then((holdersAnswer) =>
-    holdersAnswer.ok
+    holderTable(holdersAnswer).length > 0
       ? null
       : withDeadline(
           background(memo(`largest:${mint}`, 120_000, () => fetchLargestAccounts(env, fetchFn, mint), (v) => v !== null)),
@@ -413,37 +487,36 @@ async function composeXRay(ctx: Ctx, mint: string): Promise<XRayResponse | null>
   const i: Json | null = infoRes.ok ? (infoRes.data?.data?.attributes ?? null) : null
   if (!t && !i && pools.length === 0 && !onchain) return null
 
-  const { top, market, liqRes, tradesRes } = poolLevel
-  const needRpcHolders = !holdersRes.ok
+  const { top, ranked, market, liqRes, tradesRes } = poolLevel
+  const needRpcHolders = holderTable(holdersRes).length === 0
 
   const identity = buildIdentity(mint, t, i, onchain)
   const security = buildSecurity(i, top, onchain)
   const decimals = identity.decimals
   const supplyUi = num(t?.normalized_total_supply) ?? (onchain && decimals !== null ? Number(onchain.supplyRaw) / 10 ** decimals : null)
-  const holders = buildHolders(i, holdersRes, chartRes, largest, supplyUi)
-  const flow = buildFlow(pools, mint)
-  // Right after a pull the pool list can still show the old reserve while the token total is already near zero.
-  // What is left is the smaller of the two readings.
-  const reserveNow = top?.reserveUsd == null ? null : Math.min(top.reserveUsd, market.liquidityUsd ?? top.reserveUsd)
+  const holders = buildHolders(i, holdersRes, chartRes, largest, supplyUi, pools, market.oldestPoolAgeHours)
+  const flow = buildFlow(ranked, mint, market.liquidityUsd)
+  // Pool reserves count both sides of a pool while the token's liquidity counts its own side, so a pool
+  // holds up to about twice the token figure. Right after a pull the pool list can still show the old
+  // reserve while the token figure has already collapsed: what is left is the smaller reading.
+  const reserveNow = top?.reserveUsd == null ? null : market.liquidityUsd === null ? top.reserveUsd : Math.min(top.reserveUsd, 2 * market.liquidityUsd)
   const liquidity = buildLiquidity(liqRes, reserveNow, now)
   const smartMoney = buildTraders(tradersRes)
   const whaleTrades = buildWhaleTrades(tradesRes, mint)
+  // "Nobody can sell" is judged on pools where the token itself is what is bought and sold.
+  const baseFlow = aggregateFlow(ranked.slice(0, 10).filter((p) => isBaseOf(p, mint)), mint, 'h24')
+  const trendDays = holders.trend.length >= 2 ? (holders.trend[holders.trend.length - 1].t - holders.trend[0].t) / 86_400 : null
 
-  let smartMoneySellShare: number | null = null
-  if (smartMoney && smartMoney.length >= 3) {
-    const buy = smartMoney.reduce((s, r) => s + (r.buyUsd ?? 0), 0)
-    const sell = smartMoney.reduce((s, r) => s + (r.sellUsd ?? 0), 0)
-    if (buy + sell > 0) smartMoneySellShare = round(sell / (buy + sell), 3)
-  }
-
+  /** A source that answered with nothing usable did not cover anything either. */
+  const usable = (result: UpstreamResult<Json>, hasData: boolean): SourceState => (result.ok && !hasData ? 'not_found' : stateOf(result))
   const sources: SourceStatus[] = [
-    source('token', 'Token price & liquidity', 'coingecko', false, stateOf(tokenRes)),
-    source('info', 'Token security info', 'coingecko', false, stateOf(infoRes)),
+    source('token', 'Token price & liquidity', 'coingecko', false, usable(tokenRes, t !== null)),
+    source('info', 'Token security info', 'coingecko', false, usable(infoRes, i !== null)),
     source('pools', 'Liquidity pools & order flow', 'coingecko', false, stateOf(poolsRes)),
     source('trades', 'Whale trades', 'coingecko', false, top ? stateOf(tradesRes) : 'skipped'),
-    source('top_holders', 'Top holders', 'coingecko', true, stateOf(holdersRes)),
-    source('holders_chart', 'Holder trend', 'coingecko', true, stateOf(chartRes)),
-    source('top_traders', 'Smart-money traders', 'coingecko', true, stateOf(tradersRes)),
+    source('top_holders', 'Top holders', 'coingecko', true, usable(holdersRes, holderTable(holdersRes).length > 0)),
+    source('holders_chart', 'Holder trend', 'coingecko', true, usable(chartRes, holders.trend.length >= 2)),
+    source('top_traders', 'Top traders', 'coingecko', true, usable(tradersRes, (smartMoney?.length ?? 0) > 0)),
     source('liquidity_events', 'Liquidity add / remove events', 'coingecko', true, top ? stateOf(liqRes) : 'skipped'),
     source('onchain_mint', 'Mint account (authorities, Token-2022)', 'solana-rpc', false, onchain ? 'ok' : 'unavailable'),
     source('onchain_holders', 'Largest token accounts', 'solana-rpc', false, !needRpcHolders ? 'skipped' : largest ? 'ok' : 'unavailable'),
@@ -456,10 +529,9 @@ async function composeXRay(ctx: Ctx, mint: string): Promise<XRayResponse | null>
     hasMarket: pools.length > 0 || (market.liquidityUsd ?? 0) > 0,
     liquidityUsd: market.liquidityUsd,
     fdvUsd: market.fdvUsd,
-    volume24hUsd: market.volume24hUsd,
-    poolCount: market.poolCount,
     oldestPoolAgeHours: market.oldestPoolAgeHours,
-    verified: identity.verified,
+    poolAgeIsLowerBound: market.oldestPoolAgeIsLowerBound === true,
+    gtVerified: identity.gtVerified === true,
     listedOnCoinGecko: identity.coingeckoCoinId !== null,
     gtScore: security.gtScore,
     mintAuthority: security.mintAuthority,
@@ -469,21 +541,27 @@ async function composeXRay(ctx: Ctx, mint: string): Promise<XRayResponse | null>
     holderCount: holders.count,
     top10Pct: holders.top10Pct,
     holderTrendPct: holders.trendChangePct,
+    holderTrendDays: trendDays,
     developerHoldingPct: security.developerHoldingPct,
     sellPressure: flow.sellPressure,
     sellPressureWindow: flow.sellPressureWindow,
-    buys24h: flow.h24?.buys ?? null,
-    sells24h: flow.h24?.sells ?? null,
+    buys24h: baseFlow?.buys ?? null,
+    sells24h: baseFlow?.sells ?? null,
+    buyers24h: baseFlow?.buyers ?? null,
+    sellers24h: baseFlow?.sellers ?? null,
     changeH1: market.change.h1,
     changeH24: market.change.h24,
     liquidityDrainPct: liquidity?.drainPct ?? null,
+    liquidityDrainWindowHours: liquidity?.windowHours ?? null,
     communitySusReports: security.communitySusReports,
     extensions: security.extensions,
     hasSocials: i ? identity.websites.length > 0 || identity.twitter !== null || identity.telegram !== null : null,
-    smartMoneySellShare,
     coverage: { available: counted.filter((s) => s.state === 'ok').length, total: counted.length },
     unavailable: [
       ...(isTransient(tokenRes) ? ['price data'] : []),
+      // The token answered but without its liquidity figure, which nothing else may stand in for.
+      ...(!isTransient(tokenRes) && market.liquidityUsd === null && pools.length > 0 ? ['token liquidity'] : []),
+      ...(isTransient(infoRes) ? ['token security info'] : []),
       ...(isTransient(poolsRes) ? ['pools and order flow'] : []),
     ],
   }
@@ -498,7 +576,8 @@ async function composeXRay(ctx: Ctx, mint: string): Promise<XRayResponse | null>
     security,
     holders,
     flow,
-    pools: [...pools].sort((a, b) => (b.reserveUsd ?? 0) - (a.reserveUsd ?? 0)).slice(0, 8).map((p) => toPoolSummary(p, mint)),
+    // The same order the verdict used, main pool first (the app charts pools[0]); mispriced pools left out.
+    pools: (top ? [top, ...ranked.filter((p) => p !== top)] : ranked).slice(0, 8).map((p) => toPoolSummary(p, mint)),
     liquidity,
     smartMoney,
     whaleTrades,
@@ -540,6 +619,8 @@ export async function buildOhlcv(ctx: Ctx, mint: string, range: ChartRange, pool
   })
   if (!res.ok) {
     if (res.state === 'rate_limited') throw new HttpError(503, 'CoinGecko rate limit reached. Try again in a minute.', 'rate_limited')
+    // A failed call is not an empty chart: say so, so the app retries instead of drawing nothing.
+    if (res.state === 'unavailable') throw new HttpError(503, 'Chart data is temporarily unavailable. Try again shortly.', 'upstream_unavailable')
     return { mint, range, pool, candles: [], attribution: ATTRIBUTION }
   }
   const list: unknown[] = Array.isArray(res.data?.data?.attributes?.ohlcv_list) ? res.data.data.attributes.ohlcv_list : []

@@ -82,12 +82,6 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
   return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
 }
 
-export function bytesToHex(bytes: Uint8Array): string {
-  let out = ''
-  for (const b of bytes) out += b.toString(16).padStart(2, '0')
-  return out
-}
-
 export function concatBytes(...parts: Uint8Array[]): Uint8Array {
   const total = parts.reduce((n, p) => n + p.length, 0)
   const out = new Uint8Array(total)
@@ -276,14 +270,31 @@ function describeExtension(ext: { extension?: string; state?: Record<string, any
   const state = ext?.state ?? {}
   switch (name) {
     case 'transferFeeConfig': {
-      const bps = Number(state?.newerTransferFee?.transferFeeBasisPoints ?? state?.olderTransferFee?.transferFeeBasisPoints ?? 0)
-      if (!(bps > 0)) return null
+      // The newer fee takes over at a future epoch; until then the older one applies. Either may be the
+      // one a buyer pays, so the higher of the two is reported.
+      const bpsOf = (fee: unknown) => {
+        const value = Number((fee as { transferFeeBasisPoints?: unknown } | undefined)?.transferFeeBasisPoints ?? 0)
+        return Number.isFinite(value) && value > 0 ? value : 0
+      }
+      const bps = Math.max(bpsOf(state?.newerTransferFee), bpsOf(state?.olderTransferFee))
+      const adjustable = typeof state?.transferFeeConfigAuthority === 'string' && state.transferFeeConfigAuthority.length > 0
+      if (bps === 0) {
+        if (!adjustable) return null
+        return {
+          id: 'transfer_fee',
+          label: 'Transfer fee can be enabled',
+          severity: 'info',
+          detail: 'There is no transfer fee today, but the fee authority can switch one on.',
+          feeBps: 0,
+        }
+      }
       const pct = bps / 100
       return {
         id: 'transfer_fee',
         label: `Transfer tax ${pct}%`,
         severity: pct >= 10 ? 'fail' : 'warn',
-        detail: `Every transfer burns or diverts ${pct}% via the Token-2022 transfer-fee extension.`,
+        detail: `Every transfer withholds ${pct}% for the fee collector (Token-2022 transfer fee).${adjustable ? ' The fee authority can raise it.' : ''}`,
+        feeBps: bps,
       }
     }
     case 'permanentDelegate':
@@ -370,10 +381,14 @@ export async function fetchMintOnchain(env: Env, fetchFn: FetchLike, mint: strin
 }
 
 export interface LargestAccount {
+  /** The token account. */
   address: string
+  /** The wallet or program account that owns it; null when it could not be read. */
+  owner: string | null
   uiAmount: number
 }
 
+/** The largest token accounts of a mint, with their owners (pool vaults are owned by the pool or its authority). */
 export async function fetchLargestAccounts(env: Env, fetchFn: FetchLike, mint: string): Promise<LargestAccount[] | null> {
   const res = await rpcCall<{ value: Array<{ address: string; uiAmount: number | null; uiAmountString?: string }> }>(
     env,
@@ -383,8 +398,26 @@ export async function fetchLargestAccounts(env: Env, fetchFn: FetchLike, mint: s
     { cluster: 'mainnet', timeoutMs: 5000 },
   )
   if ('error' in res || !Array.isArray(res.result?.value)) return null
-  return res.result.value.map((row) => ({
+  const rows = res.result.value.slice(0, 20)
+  const owners = new Map<string, string>()
+  if (rows.length > 0) {
+    const accounts = await rpcCall<{ value: Array<{ data?: { parsed?: { info?: { owner?: unknown } } } } | null> }>(
+      env,
+      fetchFn,
+      'getMultipleAccounts',
+      [rows.map((row) => row.address), { encoding: 'jsonParsed', commitment: 'confirmed' }],
+      { cluster: 'mainnet', timeoutMs: 5000 },
+    )
+    if (!('error' in accounts) && Array.isArray(accounts.result?.value)) {
+      accounts.result.value.forEach((account, idx) => {
+        const owner = account?.data?.parsed?.info?.owner
+        if (typeof owner === 'string' && rows[idx]) owners.set(rows[idx].address, owner)
+      })
+    }
+  }
+  return rows.map((row) => ({
     address: row.address,
+    owner: owners.get(row.address) ?? null,
     uiAmount: typeof row.uiAmount === 'number' ? row.uiAmount : Number(row.uiAmountString ?? 0),
   }))
 }

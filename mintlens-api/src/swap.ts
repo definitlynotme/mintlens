@@ -1,8 +1,9 @@
 import { ATTRIBUTION, type RiskVerdict, type SwapBuildResponse, type SwapGuard, type SwapQuoteResponse, type XRayResponse } from './contract.ts'
 import type { Ctx } from './ctx.ts'
-import { DEFAULT_JUPITER_BASE } from './env.ts'
-import { USDC_MINT, WRAPPED_SOL_MINT, isSolanaAddress } from './solana.ts'
-import { HttpError, clamp, num, round } from './util.ts'
+import { DEFAULT_JUPITER_BASE, sessionSecret } from './env.ts'
+import { USDC_MINT, WRAPPED_SOL_MINT, bytesToBase64Url, hmacSha256, isSolanaAddress } from './solana.ts'
+import { HttpError, clamp, num, round, timingSafeEqual } from './util.ts'
+import { transferTaxPct } from './scoring.ts'
 import { recentXRay } from './xray.ts'
 
 type Json = Record<string, any>
@@ -96,9 +97,13 @@ export function buildGuard(input: GuardInput): SwapGuard {
     }
     if (buyingRisk) {
       const unsellable = xray.security.honeypot === true || xray.risk.checks.some((c) => c.id === 'no_sells')
-      const frozen = xray.security.extensions.some((e) => e.id === 'non_transferable')
+      const frozen = xray.security.extensions.some((e) => e.id === 'non_transferable' || e.id === 'default_frozen')
+      const tax = Math.max(0, ...xray.security.extensions.map((e) => transferTaxPct(e) ?? 0))
       if (unsellable || frozen) {
         warnings.push(`${sym} looks unsellable — MintLens will not build this buy.`)
+        blocked = true
+      } else if (tax >= 30) {
+        warnings.push(`${sym} takes a ${round(tax, 2)}% tax on every transfer — MintLens will not build this buy.`)
         blocked = true
       }
     }
@@ -146,6 +151,34 @@ function validatePair(inputMint: unknown, outputMint: unknown, amount: unknown):
   return { inputMint, outputMint, amount }
 }
 
+/** How long a quote may be built after it was issued. */
+const QUOTE_TTL_SECONDS = 300
+/** Where the seal rides inside the otherwise opaque quote the app hands back. */
+const SEAL_FIELD = '_mintlens'
+
+/** The fields the guard, the price and the user's minimum output depend on, in a fixed order. */
+function sealInput(quote: Json, expiry: number): string {
+  const fields = [quote.inputMint, quote.outputMint, quote.inAmount, quote.outAmount, quote.otherAmountThreshold, quote.swapMode, quote.slippageBps, quote.priceImpactPct, quote.swapUsdValue, quote.platformFee ?? null, quote.routePlan ?? null]
+  return `swap-quote:${expiry}:${JSON.stringify(fields)}`
+}
+
+async function sealQuote(ctx: Ctx, quote: Json): Promise<Json> {
+  const expiry = Math.floor(Date.now() / 1000) + QUOTE_TTL_SECONDS
+  const tag = bytesToBase64Url(await hmacSha256(sessionSecret(ctx.env), sealInput(quote, expiry)))
+  return { ...quote, [SEAL_FIELD]: { expiry, tag } }
+}
+
+/** The quote exactly as Jupiter issued it, once its seal shows MintLens screened it unedited and recently. */
+async function unsealQuote(ctx: Ctx, sealed: Json): Promise<Json> {
+  const { [SEAL_FIELD]: seal, ...quote } = sealed
+  const expiry = Number(seal?.expiry)
+  if (!seal || typeof seal.tag !== 'string' || !Number.isFinite(expiry)) throw new HttpError(403, 'This quote was not issued by MintLens. Get a fresh quote.', 'quote_tampered')
+  const expected = bytesToBase64Url(await hmacSha256(sessionSecret(ctx.env), sealInput(quote, expiry)))
+  if (!timingSafeEqual(expected, seal.tag)) throw new HttpError(403, 'This quote was changed after MintLens checked it. Get a fresh quote.', 'quote_tampered')
+  if (expiry * 1000 < Date.now()) throw new HttpError(410, 'This quote expired. Get a fresh quote.', 'quote_expired')
+  return quote
+}
+
 export async function buildSwapQuote(ctx: Ctx, params: URLSearchParams): Promise<SwapQuoteResponse> {
   const { inputMint, outputMint, amount } = validatePair(params.get('inputMint'), params.get('outputMint'), params.get('amount'))
   const { xray, buying, unavailable } = await loadRiskXray(ctx, inputMint, outputMint)
@@ -179,15 +212,16 @@ export async function buildSwapQuote(ctx: Ctx, params: URLSearchParams): Promise
     outUsd: tradeUsd === null ? null : round(tradeUsd * (1 - (priceImpactPct ?? 0) / 100), 2),
     route,
     guard,
-    quote,
+    // Sealed, so /v1/swap/build can tell this quote (and the guard computed for it) was not edited on the way back.
+    quote: await sealQuote(ctx, quote),
     attribution: ATTRIBUTION,
   }
 }
 
 export async function buildSwapTransaction(ctx: Ctx, body: { quote?: unknown; userPublicKey?: unknown; override?: unknown }): Promise<SwapBuildResponse> {
   if (!isSolanaAddress(body.userPublicKey)) throw new HttpError(400, 'userPublicKey must be a Solana address', 'bad_wallet')
-  const quote = body.quote as Json | null
-  if (!quote || typeof quote !== 'object') throw new HttpError(400, 'quote is required', 'bad_quote')
+  if (!body.quote || typeof body.quote !== 'object') throw new HttpError(400, 'quote is required', 'bad_quote')
+  const quote = await unsealQuote(ctx, body.quote as Json)
   const { inputMint, outputMint } = validatePair(quote.inputMint, quote.outputMint, quote.inAmount)
 
   // The guard is re-evaluated here so a risky swap cannot be built by skipping the quote screen.

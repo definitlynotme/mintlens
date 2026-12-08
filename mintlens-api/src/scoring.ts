@@ -8,13 +8,17 @@ import { clamp, fmtAge, fmtUsd, round } from './util.ts'
 export interface RiskFacts {
   /** False when CoinGecko has no market for the token at all. */
   hasMarket: boolean
+  /** The token's DEX liquidity as CoinGecko reports it for the token (`total_reserve_in_usd`). */
   liquidityUsd: number | null
   fdvUsd: number | null
-  volume24hUsd: number | null
-  poolCount: number
   oldestPoolAgeHours: number | null
-  /** CoinGecko-listed or GeckoTerminal-verified project. */
-  verified: boolean
+  /**
+   * True when CoinGecko's pool list was cut off at its page size, so the oldest pool it shows is not
+   * necessarily the token's first one: the age is then only a lower bound.
+   */
+  poolAgeIsLowerBound?: boolean
+  /** The project's token info is verified on GeckoTerminal. Mentioned in the text only: it never earns trust by itself. */
+  gtVerified?: boolean
   listedOnCoinGecko: boolean
   gtScore: number | null
   mintAuthority: boolean | null
@@ -25,25 +29,52 @@ export interface RiskFacts {
   holderCount: number | null
   top10Pct: number | null
   holderTrendPct: number | null
+  /** How many days the holder trend spans. */
+  holderTrendDays?: number | null
   developerHoldingPct: number | null
+  /** Share of sells in the window, only when that window had enough trading to mean something. */
   sellPressure: number | null
   sellPressureWindow: 'h1' | 'h24' | null
   buys24h: number | null
   sells24h: number | null
+  /** Distinct buying and selling wallets in 24h, summed over the token's main pools. */
+  buyers24h?: number | null
+  sellers24h?: number | null
   changeH1: number | null
   changeH24: number | null
-  /** Net liquidity removed in the last 24h as a share of the pool (Analyst plan). */
+  /** Net liquidity removed from the main pool as a share of the pool before the removals (Analyst plan). */
   liquidityDrainPct: number | null
+  /** Hours of history the liquidity events cover (CoinGecko returns the latest 50 events). */
+  liquidityDrainWindowHours?: number | null
   communitySusReports: number | null
   extensions: Token2022Extension[]
   /** null = token info unavailable. */
   hasSocials: boolean | null
-  /** Share of the top traders' volume that is selling (Analyst plan). */
-  smartMoneySellShare: number | null
   /** How many optional data sources answered. */
   coverage: { available: number; total: number }
   /** Core sources that failed for now (rate limit, timeout), in plain words. */
   unavailable?: string[]
+}
+
+/** An established project: listed on CoinGecko, trading for a month, with real liquidity. */
+export const TRUST_MIN_AGE_HOURS = 30 * 24
+export const TRUST_MIN_LIQUIDITY_USD = 100_000
+/** Below this much trading history an unlisted token is never called low risk. */
+export const LOW_RISK_MIN_AGE_HOURS = 14 * 24
+
+/**
+ * `trusted`: the allowances for established projects apply (an issuer's mint or freeze authority is
+ * expected, concentrated treasuries are normal). `undetermined`: the token is listed on CoinGecko but
+ * its age or liquidity could not be read, so neither the allowances nor the full suspicion apply.
+ */
+export type TrustLevel = 'trusted' | 'untrusted' | 'undetermined'
+
+export function trustLevel(facts: Pick<RiskFacts, 'listedOnCoinGecko' | 'oldestPoolAgeHours' | 'liquidityUsd'>): TrustLevel {
+  if (!facts.listedOnCoinGecko) return 'untrusted'
+  const age = facts.oldestPoolAgeHours
+  const liq = facts.liquidityUsd
+  if (age === null || liq === null) return 'undetermined'
+  return age >= TRUST_MIN_AGE_HOURS && liq >= TRUST_MIN_LIQUIDITY_USD ? 'trusted' : 'untrusted'
 }
 
 const SEVERITY_RANK: Record<RiskSeverity, number> = { fail: 3, warn: 2, info: 1, pass: 0 }
@@ -58,6 +89,18 @@ function pct(value: number, digits = 1): string {
   return `${round(value, digits)}%`
 }
 
+function plural(count: number, word: string): string {
+  return `${count.toLocaleString('en-US')} ${word}${count === 1 ? '' : 's'}`
+}
+
+/** Transfer fee of a Token-2022 `transfer_fee` extension, in percent. */
+export function transferTaxPct(ext: Token2022Extension): number | null {
+  if (ext.id !== 'transfer_fee') return null
+  if (typeof ext.feeBps === 'number' && Number.isFinite(ext.feeBps)) return ext.feeBps / 100
+  const match = /([\d.]+)%/.exec(ext.label)
+  return match ? Number(match[1]) : null
+}
+
 export function recommendedSlippageBps(liquidityUsd: number | null, extensions: Token2022Extension[] = []): number {
   let bps: number
   if (liquidityUsd === null) bps = 300
@@ -67,20 +110,22 @@ export function recommendedSlippageBps(liquidityUsd: number | null, extensions: 
   else if (liquidityUsd >= 10_000) bps = 300
   else bps = 500
   // A transfer tax is taken on top of price movement.
-  const tax = extensions.find((e) => e.id === 'transfer_fee')
-  const match = tax ? /([\d.]+)%/.exec(tax.label) : null
-  if (match) bps += Math.round(Number(match[1]) * 100)
+  const tax = extensions.map(transferTaxPct).find((value): value is number => value !== null)
+  if (tax !== undefined) bps += Math.round(tax * 100)
   return clamp(bps, 50, 5000)
 }
 
 export function scoreRisk(facts: RiskFacts): RiskResult {
   const checks: Draft[] = []
   const add = (check: Draft) => checks.push(check)
-  const trusted = facts.verified
+  const trust = trustLevel(facts)
+  const trusted = trust === 'trusted'
+  // Issuer powers are judged leniently only when the token is not known to be unestablished.
+  const lenient = trust !== 'untrusted'
 
   // ── Liquidity ──────────────────────────────────────────────────────────────
   const liq = facts.liquidityUsd
-  if (!facts.hasMarket || liq === null || liq <= 0) {
+  if (!facts.hasMarket || (liq !== null && liq <= 0)) {
     add({
       id: 'liquidity',
       label: 'No DEX liquidity',
@@ -90,6 +135,15 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
       source: 'geckoterminal',
       clause: 'no tradable liquidity',
       critical: 'No tradable liquidity',
+    })
+  } else if (liq === null) {
+    add({
+      id: 'liquidity',
+      label: 'Liquidity unknown',
+      detail: 'CoinGecko did not report how much liquidity the token has just now.',
+      severity: 'info',
+      impact: -3,
+      source: 'geckoterminal',
     })
   } else if (liq < 5_000) {
     add({
@@ -143,17 +197,18 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
   }
 
   // ── Valuation vs liquidity ─────────────────────────────────────────────────
-  if (facts.hasMarket && liq !== null && liq > 0 && facts.fdvUsd !== null && facts.fdvUsd > 0 && !trusted) {
+  // Deep liquidity does not excuse it: a $3.6B valuation on $2M of liquidity cannot be sold into either.
+  if (!lenient && facts.hasMarket && liq !== null && liq > 0 && facts.fdvUsd !== null && facts.fdvUsd > 0) {
     const ratio = facts.fdvUsd / liq
-    if (ratio >= 500 && liq < 250_000) {
+    if (ratio >= 500) {
       // An emptied pool makes the ratio astronomical; past 10,000× the exact figure says nothing more.
       const times = ratio >= 10_000 ? 'over 10,000×' : `${Math.round(ratio).toLocaleString('en-US')}×`
       add({
         id: 'fdv_liquidity',
         label: `FDV is ${times} liquidity`,
         detail: `A ${fmtUsd(facts.fdvUsd)} valuation is backed by only ${fmtUsd(liq)} of liquidity — the paper value cannot be realised.`,
-        severity: 'warn',
-        impact: -8,
+        severity: ratio >= 1_000 ? 'fail' : 'warn',
+        impact: ratio >= 1_000 ? -12 : -8,
         source: 'derived',
         clause: `a valuation ${times} its liquidity`,
       })
@@ -162,14 +217,22 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
 
   // ── Age ────────────────────────────────────────────────────────────────────
   const age = facts.oldestPoolAgeHours
+  const ageIsFloor = facts.poolAgeIsLowerBound === true
   if (facts.hasMarket && age !== null) {
-    if (age < 1) {
+    if (ageIsFloor) {
+      // CoinGecko lists only the token's top pools: the oldest of them says "at least this old", nothing more.
+      if (age >= LOW_RISK_MIN_AGE_HOURS) {
+        add({ id: 'age', label: `Trading for at least ${fmtAge(age)}`, detail: 'The market has survived long enough to build a track record.', severity: 'pass', impact: 0, source: 'geckoterminal' })
+      } else {
+        add({ id: 'age', label: `Oldest listed pool: ${fmtAge(age)}`, detail: 'CoinGecko lists only the most active pools, so the token may well be older than this.', severity: 'info', impact: 0, source: 'geckoterminal' })
+      }
+    } else if (age < 1) {
       add({ id: 'age', label: `Trading for ${fmtAge(age)}`, detail: 'Launched within the last hour. Most rugs happen in the first hours.', severity: 'fail', impact: -20, source: 'geckoterminal', clause: 'a pool less than an hour old' })
     } else if (age < 24) {
       add({ id: 'age', label: `Trading for ${fmtAge(age)}`, detail: 'Less than a day old. There is no track record yet.', severity: 'warn', impact: -14, source: 'geckoterminal', clause: `a ${fmtAge(age)}-old pool` })
     } else if (age < 72) {
       add({ id: 'age', label: `Trading for ${fmtAge(age)}`, detail: 'Only a few days of history.', severity: 'warn', impact: -8, source: 'geckoterminal', clause: 'only days of history' })
-    } else if (age < 24 * 14) {
+    } else if (age < LOW_RISK_MIN_AGE_HOURS) {
       add({ id: 'age', label: `Trading for ${fmtAge(age)}`, detail: 'Under two weeks of history.', severity: 'info', impact: -3, source: 'geckoterminal' })
     } else {
       add({ id: 'age', label: `Trading for ${fmtAge(age)}`, detail: 'The market has survived long enough to build a track record.', severity: 'pass', impact: 0, source: 'geckoterminal' })
@@ -177,12 +240,17 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
   }
 
   // ── Authorities ────────────────────────────────────────────────────────────
+  // Established issuers keep these on purpose (stablecoins, tokenized stocks, staking tokens). When the
+  // token's track record could not be read, they are a warning: neither excused nor called a rug.
   const authoritySource = facts.authoritySource
+  const unconfirmed = 'That is normal for established projects, but this token’s track record could not be confirmed just now.'
   if (facts.mintAuthority === true) {
     add(
-      trusted
-        ? { id: 'mint_authority', label: 'Mint authority active', detail: 'The issuer can still create new tokens. Common for stablecoins, tokenized assets and staking tokens of verified projects.', severity: 'info', impact: -4, source: authoritySource }
-        : { id: 'mint_authority', label: 'Supply can be inflated', detail: 'The mint authority was never revoked: the creator can print unlimited tokens and dump them on holders.', severity: 'fail', impact: -22, source: authoritySource, clause: 'an active mint authority' },
+      trust === 'trusted'
+        ? { id: 'mint_authority', label: 'Mint authority active', detail: 'The issuer can still create new tokens. Common for stablecoins, tokenized assets and staking tokens of established projects.', severity: 'info', impact: -4, source: authoritySource }
+        : trust === 'undetermined'
+          ? { id: 'mint_authority', label: 'Mint authority active', detail: `The issuer can still create new tokens. ${unconfirmed}`, severity: 'warn', impact: -8, source: authoritySource, clause: 'an active mint authority' }
+          : { id: 'mint_authority', label: 'Supply can be inflated', detail: 'The mint authority was never revoked: the creator can print unlimited tokens and dump them on holders.', severity: 'fail', impact: -22, source: authoritySource, clause: 'an active mint authority' },
     )
   } else if (facts.mintAuthority === false) {
     add({ id: 'mint_authority', label: 'Mint authority revoked', detail: 'Nobody can create new tokens.', severity: 'pass', impact: 0, source: authoritySource })
@@ -192,9 +260,11 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
 
   if (facts.freezeAuthority === true) {
     add(
-      trusted
+      trust === 'trusted'
         ? { id: 'freeze_authority', label: 'Freeze authority active', detail: 'The issuer can freeze token accounts. Expected for regulated stablecoins and tokenized stocks.', severity: 'info', impact: -4, source: authoritySource }
-        : { id: 'freeze_authority', label: 'Your tokens can be frozen', detail: 'The freeze authority is active: the creator can block your wallet from selling.', severity: 'fail', impact: -22, source: authoritySource, clause: 'an active freeze authority' },
+        : trust === 'undetermined'
+          ? { id: 'freeze_authority', label: 'Freeze authority active', detail: `The issuer can freeze token accounts. ${unconfirmed}`, severity: 'warn', impact: -8, source: authoritySource, clause: 'an active freeze authority' }
+          : { id: 'freeze_authority', label: 'Your tokens can be frozen', detail: 'The freeze authority is active: the creator can block your wallet from selling.', severity: 'fail', impact: -22, source: authoritySource, clause: 'an active freeze authority' },
     )
   } else if (facts.freezeAuthority === false) {
     add({ id: 'freeze_authority', label: 'Freeze authority revoked', detail: 'Nobody can freeze your tokens.', severity: 'pass', impact: 0, source: authoritySource })
@@ -202,8 +272,8 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
     add({ id: 'freeze_authority', label: 'Freeze authority unknown', detail: 'Could not confirm whether accounts can be frozen.', severity: 'info', impact: -3, source: authoritySource })
   }
 
-  if (!trusted && facts.mintAuthority === true && facts.freezeAuthority === true) {
-    checks[checks.length - 1].critical = 'Unverified token with both mint and freeze authority active'
+  if (!lenient && facts.mintAuthority === true && facts.freezeAuthority === true) {
+    checks[checks.length - 1].critical = 'Unestablished token with both mint and freeze authority active'
   }
 
   // ── Honeypot ───────────────────────────────────────────────────────────────
@@ -211,23 +281,61 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
     add({ id: 'honeypot', label: 'Flagged as honeypot', detail: 'CoinGecko flags this token as a honeypot: buyers are unable to sell.', severity: 'fail', impact: -60, source: 'coingecko', clause: 'a honeypot flag', critical: 'Flagged as a honeypot' })
   } else if (facts.honeypot === false) {
     add({ id: 'honeypot', label: 'Not a honeypot', detail: 'CoinGecko found no sell block.', severity: 'pass', impact: 0, source: 'coingecko' })
+  } else if (facts.hasMarket) {
+    add({ id: 'honeypot', label: 'No honeypot flag available', detail: 'CoinGecko publishes no honeypot check for this token (it does not run one on Solana). MintLens checks instead whether buyers manage to sell.', severity: 'info', impact: 0, source: 'coingecko' })
   }
 
-  // Behavioural honeypot check: plenty of buys but nobody manages to sell.
-  if (facts.buys24h !== null && facts.sells24h !== null && facts.buys24h >= 30 && facts.sells24h === 0) {
+  // Behavioural honeypot checks: plenty of buyers, but (almost) nobody manages to sell.
+  const noSells = facts.buys24h !== null && facts.sells24h !== null && facts.buys24h >= 30 && facts.sells24h === 0
+  if (noSells) {
     add({ id: 'no_sells', label: 'Nobody has sold', detail: `${facts.buys24h} buys and zero sells in 24h — the classic pattern of a token that cannot be sold.`, severity: 'fail', impact: -40, source: 'derived', clause: 'zero successful sells', critical: 'Buys but zero sells in 24h' })
+  }
+  const buyers = facts.buyers24h ?? null
+  const sellers = facts.sellers24h ?? null
+  if (!noSells && buyers !== null && sellers !== null && buyers >= 200) {
+    const ratio = sellers / buyers
+    if (ratio < 0.05) {
+      // Under 2% it is treated like zero sells: the swap guard refuses to build a buy (`no_sells`).
+      const almostNone = ratio < 0.02
+      const label = `${plural(sellers, 'seller')} for ${plural(buyers, 'buyer')}`
+      add({
+        id: almostNone ? 'no_sells' : 'sell_ratio',
+        label,
+        detail: `Only ${pct(ratio * 100, 1)} as many wallets sold as bought in 24h. Tokens that block or tax selling look like this.`,
+        severity: 'fail',
+        impact: almostNone ? -40 : -20,
+        source: 'derived',
+        clause: `${plural(sellers, 'seller')} against ${plural(buyers, 'buyer')}`,
+        critical: almostNone ? `Almost nobody sells: ${label} in 24h` : undefined,
+      })
+    }
   }
 
   // ── Token-2022 extensions (read straight from the mint account) ────────────
   for (const ext of facts.extensions) {
-    if (ext.severity === 'fail') {
+    const tax = transferTaxPct(ext)
+    if (ext.id === 'non_transferable' || ext.id === 'default_frozen') {
+      // Whoever issued it, a token you cannot move or that arrives frozen cannot be sold.
+      add({ id: `ext_${ext.id}`, label: ext.label, detail: ext.detail, severity: 'fail', impact: -40, source: 'solana-rpc', clause: ext.label.toLowerCase(), critical: ext.label })
+    } else if (tax !== null && tax >= 10) {
+      add({
+        id: `ext_${ext.id}`,
+        label: ext.label,
+        detail: ext.detail,
+        severity: 'fail',
+        impact: tax >= 30 ? -40 : -25,
+        source: 'solana-rpc',
+        clause: ext.label.toLowerCase(),
+        critical: tax >= 30 ? `Transfer tax of ${round(tax, 2)}%` : undefined,
+      })
+    } else if (ext.severity === 'fail') {
       add(
-        trusted
-          ? { id: `ext_${ext.id}`, label: ext.label, detail: `${ext.detail} Present on a verified token.`, severity: 'warn', impact: -6, source: 'solana-rpc', clause: ext.label.toLowerCase() }
-          : { id: `ext_${ext.id}`, label: ext.label, detail: ext.detail, severity: 'fail', impact: -25, source: 'solana-rpc', clause: ext.label.toLowerCase(), critical: ext.id === 'transfer_fee' ? undefined : ext.label },
+        lenient
+          ? { id: `ext_${ext.id}`, label: ext.label, detail: `${ext.detail} Present on an established token.`, severity: 'warn', impact: -6, source: 'solana-rpc', clause: ext.label.toLowerCase() }
+          : { id: `ext_${ext.id}`, label: ext.label, detail: ext.detail, severity: 'fail', impact: -25, source: 'solana-rpc', clause: ext.label.toLowerCase(), critical: ext.label },
       )
     } else if (ext.severity === 'warn') {
-      add({ id: `ext_${ext.id}`, label: ext.label, detail: ext.detail, severity: trusted ? 'info' : 'warn', impact: trusted ? -2 : -8, source: 'solana-rpc', clause: trusted ? undefined : ext.label.toLowerCase() })
+      add({ id: `ext_${ext.id}`, label: ext.label, detail: ext.detail, severity: lenient ? 'info' : 'warn', impact: lenient ? -2 : -8, source: 'solana-rpc', clause: lenient ? undefined : ext.label.toLowerCase() })
     } else {
       add({ id: `ext_${ext.id}`, label: ext.label, detail: ext.detail, severity: 'info', impact: 0, source: 'solana-rpc' })
     }
@@ -236,16 +344,18 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
   // ── Holder concentration ───────────────────────────────────────────────────
   const top10 = facts.top10Pct
   if (top10 !== null) {
-    if (top10 >= 80) {
+    if (top10 >= 95) {
+      add({ id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'Ten wallets hold practically the whole supply: nothing is left to trade.', severity: 'fail', impact: -35, source: 'coingecko', clause: `top-10 wallets holding ${pct(top10)}`, critical: `Top 10 wallets hold ${pct(top10)} of supply` })
+    } else if (top10 >= 80) {
       add(
-        trusted
-          ? { id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'Supply is highly concentrated. For verified projects this is usually treasury, staking or exchange wallets.', severity: 'warn', impact: -12, source: 'coingecko', clause: `top-10 wallets holding ${pct(top10)}` }
+        lenient
+          ? { id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'Supply is highly concentrated. For established projects this is usually treasury, staking or exchange wallets.', severity: 'warn', impact: -12, source: 'coingecko', clause: `top-10 wallets holding ${pct(top10)}` }
           : { id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'A handful of wallets control almost the whole supply and can crash the price at will.', severity: 'fail', impact: -28, source: 'coingecko', clause: `top-10 wallets holding ${pct(top10)}`, critical: `Top 10 wallets hold ${pct(top10)} of supply` },
       )
     } else if (top10 >= 50) {
-      add({ id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: trusted ? 'Concentrated supply — usually treasury, staking or exchange wallets on a verified project.' : 'More than half the supply sits in ten wallets.', severity: 'warn', impact: trusted ? -7 : -14, source: 'coingecko', clause: `top-10 wallets holding ${pct(top10)}` })
+      add({ id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: lenient ? 'Concentrated supply — usually treasury, staking or exchange wallets on an established project.' : 'More than half the supply sits in ten wallets.', severity: 'warn', impact: lenient ? -7 : -14, source: 'coingecko', clause: `top-10 wallets holding ${pct(top10)}` })
     } else if (top10 >= 30) {
-      add({ id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'Moderately concentrated.', severity: 'info', impact: trusted ? -2 : -5, source: 'coingecko' })
+      add({ id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'Moderately concentrated.', severity: 'info', impact: lenient ? -2 : -5, source: 'coingecko' })
     } else {
       add({ id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'Supply is well distributed.', severity: 'pass', impact: 0, source: 'coingecko' })
     }
@@ -254,26 +364,28 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
   }
 
   // ── Holder count & trend ───────────────────────────────────────────────────
-  const holders = facts.holderCount
+  // A token with a pool has holders: a count of zero means "not indexed yet", not "nobody".
+  const holders = facts.holderCount !== null && facts.holderCount > 0 ? facts.holderCount : null
   if (holders !== null) {
-    const label = `${holders.toLocaleString('en-US')} holders`
-    if (holders < 50) add({ id: 'holders', label, detail: 'Almost nobody holds this token.', severity: 'fail', impact: -12, source: 'coingecko', clause: `only ${holders} holders` })
-    else if (holders < 300) add({ id: 'holders', label, detail: 'A very small holder base.', severity: 'warn', impact: -7, source: 'coingecko', clause: `only ${holders} holders` })
+    const label = plural(holders, 'holder')
+    if (holders < 50) add({ id: 'holders', label, detail: 'Almost nobody holds this token.', severity: 'fail', impact: -12, source: 'coingecko', clause: `only ${label}` })
+    else if (holders < 300) add({ id: 'holders', label, detail: 'A very small holder base.', severity: 'warn', impact: -7, source: 'coingecko', clause: `only ${label}` })
     else if (holders < 1000) add({ id: 'holders', label, detail: 'A small but real holder base.', severity: 'info', impact: -3, source: 'coingecko' })
     else add({ id: 'holders', label, detail: 'A broad holder base.', severity: 'pass', impact: 0, source: 'coingecko' })
   }
 
   const trend = facts.holderTrendPct
   if (trend !== null) {
-    if (trend <= -15) add({ id: 'holder_trend', label: `Holders ${pct(trend)} in 7d`, detail: 'Holders are leaving fast.', severity: 'warn', impact: -8, source: 'coingecko', clause: 'a shrinking holder base' })
-    else if (trend <= -5) add({ id: 'holder_trend', label: `Holders ${pct(trend)} in 7d`, detail: 'The holder base is shrinking.', severity: 'info', impact: -3, source: 'coingecko' })
-    else add({ id: 'holder_trend', label: `Holders ${trend >= 0 ? '+' : ''}${pct(trend)} in 7d`, detail: trend >= 5 ? 'The holder base is growing.' : 'The holder base is stable.', severity: 'pass', impact: 0, source: 'coingecko' })
+    const span = `in ${Math.max(1, Math.round(facts.holderTrendDays ?? 7))}d`
+    if (trend <= -15) add({ id: 'holder_trend', label: `Holders ${pct(trend)} ${span}`, detail: 'Holders are leaving fast.', severity: 'warn', impact: -8, source: 'coingecko', clause: 'a shrinking holder base' })
+    else if (trend <= -5) add({ id: 'holder_trend', label: `Holders ${pct(trend)} ${span}`, detail: 'The holder base is shrinking.', severity: 'info', impact: -3, source: 'coingecko' })
+    else add({ id: 'holder_trend', label: `Holders ${trend >= 0 ? '+' : ''}${pct(trend)} ${span}`, detail: trend >= 5 ? 'The holder base is growing.' : 'The holder base is stable.', severity: 'pass', impact: 0, source: 'coingecko' })
   }
 
   // ── Developer wallet ───────────────────────────────────────────────────────
   const dev = facts.developerHoldingPct
   if (dev !== null) {
-    if (dev >= 20) add({ id: 'dev_holding', label: `Creator holds ${pct(dev)}`, detail: 'The deployer wallet still holds a large share of supply.', severity: trusted ? 'warn' : 'fail', impact: trusted ? -6 : -15, source: 'coingecko', clause: `the creator holding ${pct(dev)}` })
+    if (dev >= 20) add({ id: 'dev_holding', label: `Creator holds ${pct(dev)}`, detail: 'The deployer wallet still holds a large share of supply and can sell it at any time.', severity: 'fail', impact: lenient ? -8 : -15, source: 'coingecko', clause: `the creator holding ${pct(dev)}` })
     else if (dev >= 5) add({ id: 'dev_holding', label: `Creator holds ${pct(dev)}`, detail: 'The deployer wallet holds a meaningful share of supply.', severity: 'warn', impact: -7, source: 'coingecko', clause: `the creator holding ${pct(dev)}` })
     else add({ id: 'dev_holding', label: `Creator holds ${pct(dev)}`, detail: 'The deployer wallet holds little or nothing.', severity: 'pass', impact: 0, source: 'coingecko' })
   }
@@ -300,16 +412,13 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
   // ── Liquidity removal (Analyst plan) ───────────────────────────────────────
   const drain = facts.liquidityDrainPct
   if (drain !== null) {
-    if (drain >= 50) add({ id: 'lp_drain', label: `${pct(drain, 0)} of liquidity pulled`, detail: 'Liquidity providers removed most of the pool in the last 24h — a rug pull in progress.', severity: 'fail', impact: -30, source: 'geckoterminal', clause: 'liquidity being pulled', critical: `${pct(drain, 0)} of liquidity removed in 24h` })
-    else if (drain >= 20) add({ id: 'lp_drain', label: `${pct(drain, 0)} of liquidity pulled`, detail: 'A significant share of liquidity left the pool in the last 24h.', severity: 'warn', impact: -12, source: 'geckoterminal', clause: `${pct(drain, 0)} of liquidity removed` })
-    else add({ id: 'lp_drain', label: 'Liquidity is stable', detail: 'No meaningful net liquidity removal in the last 24h.', severity: 'pass', impact: 0, source: 'geckoterminal' })
-  }
-
-  // ── Smart money (Analyst plan) ─────────────────────────────────────────────
-  const sms = facts.smartMoneySellShare
-  if (sms !== null) {
-    if (sms >= 0.75) add({ id: 'smart_money', label: 'Top traders are exiting', detail: `${pct(sms * 100, 0)} of the top traders' volume is selling.`, severity: 'warn', impact: -6, source: 'coingecko', clause: 'top traders exiting' })
-    else add({ id: 'smart_money', label: 'Top traders still positioned', detail: 'The most profitable wallets are not rushing for the exit.', severity: 'pass', impact: 0, source: 'coingecko' })
+    const windowHours = facts.liquidityDrainWindowHours ?? null
+    const span = windowHours !== null && windowHours < 23.5 ? `the last ${fmtAge(windowHours)}` : '24h'
+    const pulled = `${pct(drain, 0)} of liquidity pulled`
+    if (drain >= 50) add({ id: 'lp_drain', label: pulled, detail: `Liquidity providers removed most of the main pool in ${span} — a rug pull in progress.`, severity: 'fail', impact: -30, source: 'geckoterminal', clause: 'liquidity being pulled', critical: `${pct(drain, 0)} of liquidity removed in ${span}` })
+    else if (drain >= 25) add({ id: 'lp_drain', label: pulled, detail: `A large share of the main pool's liquidity left in ${span}.`, severity: 'fail', impact: -18, source: 'geckoterminal', clause: `${pct(drain, 0)} of liquidity removed` })
+    else if (drain >= 10) add({ id: 'lp_drain', label: pulled, detail: `Some liquidity left the main pool in ${span}.`, severity: 'warn', impact: -8, source: 'geckoterminal', clause: `${pct(drain, 0)} of liquidity removed` })
+    else add({ id: 'lp_drain', label: 'Liquidity is stable', detail: `No meaningful net liquidity removal in ${span}.`, severity: 'pass', impact: 0, source: 'geckoterminal' })
   }
 
   // ── CoinGecko trust signals ────────────────────────────────────────────────
@@ -324,19 +433,31 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
 
   if (facts.listedOnCoinGecko) {
     add({ id: 'listing', label: 'Listed on CoinGecko', detail: 'The token passed CoinGecko listing review.', severity: 'pass', impact: 0, source: 'coingecko' })
-  } else if (facts.verified) {
-    add({ id: 'listing', label: 'Verified on GeckoTerminal', detail: 'The project verified its token info with GeckoTerminal.', severity: 'pass', impact: 0, source: 'geckoterminal' })
   } else if (facts.hasMarket) {
-    add({ id: 'listing', label: 'Not listed on CoinGecko', detail: 'The token is only tracked on-chain and has not been reviewed.', severity: 'info', impact: -4, source: 'coingecko' })
+    add({
+      id: 'listing',
+      label: 'Not listed on CoinGecko',
+      detail: facts.gtVerified === true
+        ? 'Only the project’s own token info is verified on GeckoTerminal; CoinGecko has not reviewed the token.'
+        : 'The token is only tracked on-chain and has not been reviewed.',
+      severity: 'info',
+      impact: -4,
+      source: 'coingecko',
+      clause: 'an unlisted token',
+    })
   }
 
-  if (facts.hasSocials === false && !trusted) {
+  if (facts.hasSocials === false && !lenient) {
     add({ id: 'socials', label: 'No website or socials', detail: 'The token publishes no website, X or Telegram.', severity: 'info', impact: -3, source: 'coingecko' })
   }
 
   const sus = facts.communitySusReports
   if (sus !== null && sus >= 3) {
-    add({ id: 'sus_reports', label: `${sus} community reports`, detail: 'GeckoTerminal users flagged this pool as suspicious.', severity: sus >= 10 ? 'warn' : 'info', impact: sus >= 10 ? -5 : -2, source: 'geckoterminal', clause: sus >= 10 ? `${sus} community reports` : undefined })
+    if (lenient) {
+      add({ id: 'sus_reports', label: `${sus} community reports`, detail: 'GeckoTerminal users flagged the main pool as suspicious. On an established token this is usually noise.', severity: 'info', impact: 0, source: 'geckoterminal' })
+    } else {
+      add({ id: 'sus_reports', label: `${sus} community reports`, detail: 'GeckoTerminal users flagged this pool as suspicious.', severity: sus >= 10 ? 'warn' : 'info', impact: sus >= 10 ? -5 : -2, source: 'geckoterminal', clause: sus >= 10 ? `${sus} community reports` : undefined })
+    }
   }
 
   // ── Verdict ────────────────────────────────────────────────────────────────
@@ -351,17 +472,35 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
   else if (score < 75) verdict = 'CAUTION'
   else verdict = 'SAFE'
 
-  // A check that could not run is not a check that passed. "Low risk" needs the three
-  // things a rug is made of to have actually been looked at: who can mint or freeze,
-  // who holds the supply, and whether the market data arrived at all.
+  // A check that could not run is not a check that passed. "Low risk" needs the things a rug is
+  // made of to have actually been looked at: who can mint or freeze, who holds the supply, the
+  // token's own security info, and whether the market data arrived at all.
   const gaps = [...(facts.unavailable ?? [])]
   if (!blind) {
     if (facts.mintAuthority === null) gaps.push('mint and freeze authority')
     if (facts.top10Pct === null) gaps.push('holder concentration')
   }
   const incomplete = gaps.length > 0
-  const capped = incomplete && verdict === 'SAFE'
-  if (capped) verdict = 'CAUTION'
+
+  // "Low risk" is a high bar, not a high score. A score adds small penalties up; one serious
+  // problem is enough to withhold the label: any failed check, thin or modest liquidity, a launch
+  // that is days old, or (for a token that has not earned trust) less than two weeks of trading.
+  const withheld: string[] = []
+  if (verdict === 'SAFE') {
+    for (const check of checks) {
+      const blocking = check.severity === 'fail' || (check.severity === 'warn' && (check.id === 'liquidity' || check.id === 'age'))
+      if (blocking) withheld.push(check.clause ?? check.label.toLowerCase())
+    }
+    const provenAge = age !== null && age >= LOW_RISK_MIN_AGE_HOURS
+    const ageFlagged = checks.some((c) => c.id === 'age' && (c.severity === 'warn' || c.severity === 'fail'))
+    if (!trusted && !provenAge && !ageFlagged) {
+      // An age that is missing because a source failed is already reported as a gap.
+      if (age !== null) withheld.push(`only ${fmtAge(age)} of ${ageIsFloor ? 'confirmed ' : ''}trading history`)
+      else if (!incomplete) withheld.push('an unknown trading history')
+    }
+  }
+  const capped = verdict === 'SAFE' && withheld.length === 0 && incomplete
+  if (verdict === 'SAFE' && (withheld.length > 0 || incomplete)) verdict = 'CAUTION'
   if (incomplete) {
     add({
       id: 'incomplete',
@@ -373,7 +512,7 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
     })
   }
 
-  const finalScore = verdict === 'DANGER' ? Math.min(score, 44) : capped ? Math.min(score, 74) : score
+  const finalScore = verdict === 'DANGER' ? Math.min(score, 44) : capped || withheld.length > 0 ? Math.min(score, 74) : score
 
   const ordered = [...checks].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity] || a.impact - b.impact)
   const clauses = ordered.filter((c) => c.clause && c.severity !== 'pass' && c.severity !== 'info').map((c) => c.clause as string)
@@ -386,6 +525,9 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
   } else if (verdict === 'DANGER') {
     headline = 'High risk'
     summary = clauses.length > 0 ? `Red flags: ${joinClauses(clauses.slice(0, 3))}.` : 'Too many weak signals add up to a high-risk token.'
+  } else if (withheld.length > 0) {
+    headline = 'Caution'
+    summary = `Not low risk yet: ${joinClauses(unique([...withheld, ...clauses]).slice(0, 3))}.${incomplete ? ` ${capitalize(joinClauses(gaps))} could not be checked either.` : ''}`
   } else if (capped) {
     headline = 'Incomplete scan'
     summary = `Nothing alarming in what could be read, but ${joinClauses(gaps)} could not be checked. Rescan before you rely on this.`
@@ -398,6 +540,13 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
     summary = clauses.length > 0 ? `No critical red flags across ${checks.length} checks. Note ${joinClauses(clauses.slice(0, 2))}.` : `No red flags across ${checks.length} checks (${passes} passed).`
   }
 
+  // Coverage agrees with the gaps: evidence that is missing is not a signal that was covered,
+  // even when its source answered (with nothing usable in it).
+  const coverage = {
+    total: facts.coverage.total,
+    available: clamp(Math.min(facts.coverage.available, facts.coverage.total - gaps.length), 0, facts.coverage.total),
+  }
+
   return {
     verdict,
     score: verdict === 'UNKNOWN' ? 0 : finalScore,
@@ -405,13 +554,22 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
     summary,
     checks: ordered.map(({ clause: _clause, critical: _critical, ...check }) => check),
     criticalFlags,
-    coverage: facts.coverage,
+    coverage,
     incomplete,
     gaps,
     haptic: verdict === 'SAFE' ? 'safe' : verdict === 'DANGER' ? 'danger' : 'caution',
     requiresOverride: verdict === 'DANGER',
     recommendedSlippageBps: recommendedSlippageBps(facts.liquidityUsd, facts.extensions),
+    trusted,
   }
+}
+
+function unique(parts: string[]): string[] {
+  return [...new Set(parts)]
+}
+
+function capitalize(text: string): string {
+  return text ? text[0].toUpperCase() + text.slice(1) : text
 }
 
 function joinClauses(parts: string[]): string {

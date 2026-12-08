@@ -68,6 +68,9 @@ test('CORS preflight, unknown routes and legal pages', async () => {
     assert.match(res.headers.get('Content-Type'), /text\/html/)
     assert.match(await res.text(), /Data provided by CoinGecko/)
   }
+  // Solana dApp Store developer agreement: the store is not a party to the app's terms.
+  const terms = await (await call(DEMO, fetchFn, 'GET', '/terms')).text()
+  assert.match(terms, /Solana Mobile is not a party to them and is not responsible for MintLens or its content/)
 })
 
 test('the API key never appears in any response, header or error — even when upstream echoes it', async () => {
@@ -306,11 +309,12 @@ test('alerts: create, trigger on a liquidity drop, cool down, test alert, delete
   let liquidity = null
   const fetchFn = mockFetch({
     cg: (c) => {
-      if (liquidity !== null && c.path.endsWith(`/tokens/${SKR}`)) {
-        const token = fixture('fx_skr_token.json')
-        token.data.attributes.total_reserve_in_usd = String(liquidity)
-        return jsonResponse(token)
-      }
+      if (liquidity === null) return undefined
+      const token = fixture('fx_skr_token.json')
+      token.data.attributes.total_reserve_in_usd = String(liquidity)
+      if (c.path.endsWith(`/tokens/${SKR}`)) return jsonResponse(token)
+      // The watchdog reads price and liquidity with one batched call.
+      if (c.path.includes('/tokens/multi/')) return jsonResponse({ data: [token.data], included: [] })
       return undefined
     },
   })
@@ -349,7 +353,7 @@ test('alerts: create, trigger on a liquidity drop, cool down, test alert, delete
     assert.match(event.title, /SKR liquidity down 8\d%/)
     assert.ok(event.value > 75)
 
-    // Still breached, but within the cooldown → no duplicate notification.
+    // Liquidity stays at the new level: the baseline moved with the alert, so the same drop is not reported twice.
     check = await (await call(DEMO, fetchFn, 'POST', '/v1/alerts/check', { token })).json()
     assert.equal(check.events.length, 0)
   } finally {
@@ -439,10 +443,23 @@ test('alerts are private to the wallet that created them, and the limit rises fo
 })
 
 test('the cron handler evaluates stored alerts for every wallet', async () => {
-  const fetchFn = mockFetch()
+  let price = null
+  const fetchFn = mockFetch({
+    cg: (c) => {
+      if (price === null || !c.path.includes('/tokens/multi/')) return undefined
+      const token = fixture('fx_skr_token.json')
+      token.data.attributes.price_usd = String(price)
+      return jsonResponse({ data: [token.data], included: [] })
+    },
+  })
   const wallet = await makeWallet()
   const { token } = await (await signIn(DEMO, fetchFn, wallet)).json()
-  await call(DEMO, fetchFn, 'POST', '/v1/alerts', { token, body: { mint: SKR, type: 'PRICE_ABOVE', threshold: 0.000001 } })
+  // A watchdog whose condition already holds is refused: it would fire at once and then never again.
+  const met = await call(DEMO, fetchFn, 'POST', '/v1/alerts', { token, body: { mint: SKR, type: 'PRICE_ABOVE', threshold: 0.000001 } })
+  assert.equal(met.status, 409)
+  assert.equal((await met.json()).code, 'condition_already_met')
+  assert.equal((await call(DEMO, fetchFn, 'POST', '/v1/alerts', { token, body: { mint: SKR, type: 'PRICE_ABOVE', threshold: 1 } })).status, 201)
+  price = 1.5
 
   const realFetch = globalThis.fetch
   globalThis.fetch = fetchFn
@@ -528,19 +545,38 @@ test('majors-only pairs skip the X-Ray entirely', async () => {
 })
 
 test('swap build enforces the guard server-side', async () => {
-  const fetchFn = mockFetch()
+  let impact = '0'
+  const fetchFn = mockFetch({ jupiter: (c) => (c.path.endsWith('/quote') ? jsonResponse({ ...fixture('jup_quote.json'), priceImpactPct: impact }) : undefined) })
   const wallet = await makeWallet()
-  const quote = fixture('jup_quote.json')
+  const quoteFor = async () => (await (await call(DEMO, fetchFn, 'GET', `/v1/swap/quote?inputMint=${WSOL}&outputMint=${SKR}&amount=100000000`)).json()).quote
+  const quote = await quoteFor()
   const ok = await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote, userPublicKey: wallet.address } })
   assert.equal(ok.status, 200)
   const built = await ok.json()
   assert.ok(built.transaction.length > 100)
   const sent = JSON.parse(fetchFn.calls.find((c) => c.path.endsWith('/swap/v1/swap')).body)
   assert.equal(sent.userPublicKey, wallet.address)
-  assert.deepEqual(sent.quoteResponse, quote)
+  // Jupiter gets its own quote back, without the MintLens seal.
+  assert.deepEqual(sent.quoteResponse, fixture('jup_quote.json'))
+
+  // A quote edited on the way back, or never issued by MintLens, is refused: the guard was computed for the quote as issued.
+  const edited = await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote: { ...quote, slippageBps: 5000 }, userPublicKey: wallet.address } })
+  assert.equal(edited.status, 403)
+  assert.equal((await edited.json()).code, 'quote_tampered')
+  assert.equal((await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote: fixture('jup_quote.json'), userPublicKey: wallet.address } })).status, 403)
+  const realNow = Date.now
+  Date.now = () => realNow() + 6 * 60_000
+  try {
+    const stale = await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote, userPublicKey: wallet.address } })
+    assert.equal(stale.status, 410)
+    assert.equal((await stale.json()).code, 'quote_expired')
+  } finally {
+    Date.now = realNow
+  }
 
   // A high-impact quote cannot be built without an explicit override.
-  const risky = { ...quote, priceImpactPct: '0.22' }
+  impact = '0.22'
+  const risky = await quoteFor()
   const refused = await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote: risky, userPublicKey: wallet.address } })
   assert.equal(refused.status, 409)
   assert.equal((await refused.json()).code, 'override_required')

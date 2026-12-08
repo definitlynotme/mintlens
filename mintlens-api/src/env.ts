@@ -1,10 +1,13 @@
+import { HttpError } from './util.ts'
+
 /** Minimal KV surface used by the Worker (matches Cloudflare's KVNamespace). */
 export interface KVNamespace {
   get(key: string, type?: 'text'): Promise<string | null>
-  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>
+  getWithMetadata<M = unknown>(key: string, type?: 'text'): Promise<{ value: string | null; metadata: M | null }>
+  put(key: string, value: string, options?: { expirationTtl?: number; metadata?: unknown }): Promise<void>
   delete(key: string): Promise<void>
-  list(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<{
-    keys: Array<{ name: string }>
+  list<M = unknown>(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<{
+    keys: Array<{ name: string; metadata?: M }>
     list_complete?: boolean
     cursor?: string
   }>
@@ -17,9 +20,11 @@ export interface Env {
   COINGECKO_API_TIER?: string
   /** Optional root URL override (tests / self-hosted mirrors). */
   COINGECKO_BASE_URL?: string
+  /** CoinGecko calls per minute one isolate allows itself (default 250 on the Analyst plan, unlimited otherwise). */
+  COINGECKO_RATE_PER_MIN?: string
   /** `false` disables the keyless GeckoTerminal fallback used for local development. */
   ALLOW_PUBLIC_FALLBACK?: string
-  /** HMAC secret for SIWS nonces, session tokens and stamp tickets. */
+  /** HMAC secret for SIWS nonces, session tokens, stamp tickets and swap quotes. Required for those features. */
   SESSION_SECRET?: string
   /** Comma-separated mainnet JSON-RPC URLs, tried in order. */
   SOLANA_MAINNET_RPC?: string
@@ -33,6 +38,8 @@ export interface Env {
   SIWS_DOMAIN?: string
   /** Milliseconds optional data sources may take before a response is sent without them (default 4500). */
   SOURCE_TIMEOUT_MS?: string
+  /** Sponsored (relayer-paid) devnet stamps across all wallets per UTC day (default 200). */
+  STAMP_GLOBAL_DAILY_CAP?: string
   /** SKR balance that unlocks the higher alert limit (default 100). */
   SKR_PERK_MIN_BALANCE?: string
   /** Android package allowed to present this origin as its wallet identity (default `com.mintlens.app`). */
@@ -50,10 +57,18 @@ export interface Env {
 export const DEFAULT_MAINNET_RPCS = ['https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com']
 export const DEFAULT_DEVNET_RPCS = ['https://api.devnet.solana.com', 'https://solana-devnet.api.onfinality.io/public']
 export const DEFAULT_JUPITER_BASE = 'https://lite-api.jup.ag'
-export const DEV_SESSION_SECRET = 'mintlens-dev-only-session-secret'
-
+/**
+ * HMAC key for sessions, SIWS nonces, stamp tickets and swap quotes. Without one those features answer 503:
+ * a guessable built-in default would let anyone mint sessions.
+ */
 export function sessionSecret(env: Env): string {
-  return env.SESSION_SECRET?.trim() || DEV_SESSION_SECRET
+  const secret = env.SESSION_SECRET?.trim()
+  if (!secret) throw new HttpError(503, 'Sign-in and signed actions are not configured on this server yet.', 'sessions_unavailable')
+  return secret
+}
+
+export function sessionsConfigured(env: Env): boolean {
+  return Boolean(env.SESSION_SECRET?.trim())
 }
 
 /** Configured endpoints first, in order; the public ones stay behind them as a last resort. */

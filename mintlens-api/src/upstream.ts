@@ -46,18 +46,41 @@ const memoryCache = new Map<string, CacheEntry>()
 const inflight = new Map<string, { work: Promise<UpstreamResult<unknown>>; started: number }>()
 const INFLIGHT_MAX_MS = 25_000
 
-/** Per-isolate memory of "this key is a Demo key" / "keyless CoinGecko is refusing us". */
+/** Per-isolate memory of "this key is a Demo key" / "keyless CoinGecko is refusing us" / "CoinGecko said slow down". */
 const learned = {
   keyIsDemo: null as boolean | null,
   keylessBlockedUntil: 0,
+  cooldownUntil: 0,
 }
+
+/** After a 429, requests that have a cached copy are answered from it for this long instead of asking again. */
+const RATE_LIMIT_COOLDOWN_MS = 15_000
+/** "No such token" / "not tracked" answers are remembered this long, so repeated scans of junk cost nothing. */
+const NEGATIVE_TTL_MS = 60_000
+const NEGATIVE_MAX = 1000
+const negative = new Map<string, { state: UpstreamFailState; status: number; until: number }>()
+
+/**
+ * Per-isolate token bucket in front of CoinGecko (the Analyst plan allows 500 calls a minute per key, shared by
+ * every isolate). A call waits up to BUCKET_MAX_WAIT_MS for a token; past that it is answered from cache or
+ * reported as rate limited, without spending upstream quota.
+ */
+const ANALYST_CALLS_PER_MINUTE = 250
+const BUCKET_MAX_WAIT_MS = 1500
+const bucket = { tokens: Number.NaN, updated: 0 }
 
 export function resetUpstreamStateForTests(): void {
   memoryCache.clear()
   inflight.clear()
+  negative.clear()
   learned.keyIsDemo = null
   learned.keylessBlockedUntil = 0
+  learned.cooldownUntil = 0
+  bucket.tokens = Number.NaN
+  bucket.updated = 0
 }
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 function memoryGet(key: string): CacheHit | null {
   const hit = memoryCache.get(key)
@@ -169,6 +192,7 @@ export class CoinGeckoClient {
   private readonly baseOverride: string | null
   private readonly declaredTier: string
   private readonly allowPublicFallback: boolean
+  private readonly configuredRate: number | null
   private readonly fetchFn: FetchLike
   private readonly keepAlive: (work: Promise<unknown>) => void
 
@@ -181,6 +205,8 @@ export class CoinGeckoClient {
     this.baseOverride = env.COINGECKO_BASE_URL?.trim().replace(/\/+$/, '') || null
     this.declaredTier = (env.COINGECKO_API_TIER || '').trim().toLowerCase()
     this.allowPublicFallback = (env.ALLOW_PUBLIC_FALLBACK ?? 'true').toLowerCase() !== 'false'
+    const rate = Number(env.COINGECKO_RATE_PER_MIN)
+    this.configuredRate = Number.isFinite(rate) && rate > 0 ? rate : null
     this.fetchFn = fetchFn ?? fetch
     this.keepAlive = keepAlive ?? (() => undefined)
   }
@@ -219,8 +245,35 @@ export class CoinGeckoClient {
     return url.toString()
   }
 
+  /** Calls per minute this isolate allows itself: the Analyst default, any tier when COINGECKO_RATE_PER_MIN is set. */
+  private ratePerMinute(): number | null {
+    return this.configuredRate ?? (this.tier === 'analyst' ? ANALYST_CALLS_PER_MINUTE : null)
+  }
+
+  /** Takes a token from the bucket, waiting briefly if needed. False when the wait would be too long. */
+  private async takeToken(): Promise<boolean> {
+    const perMinute = this.ratePerMinute()
+    if (perMinute === null) return true
+    const capacity = Math.max(5, perMinute / 4)
+    const now = Date.now()
+    if (!Number.isFinite(bucket.tokens)) {
+      bucket.tokens = capacity
+      bucket.updated = now
+    }
+    bucket.tokens = Math.min(capacity, bucket.tokens + (Math.max(0, now - bucket.updated) * perMinute) / 60_000)
+    bucket.updated = now
+    if (bucket.tokens >= 1) {
+      bucket.tokens -= 1
+      return true
+    }
+    const waitMs = ((1 - bucket.tokens) * 60_000) / perMinute
+    if (waitMs > BUCKET_MAX_WAIT_MS) return false
+    bucket.tokens -= 1
+    await sleep(waitMs)
+    return true
+  }
+
   private async rawFetch(url: string, headers: Record<string, string>, timeoutMs: number): Promise<{ status: number; body: string }> {
-    let lastError: unknown = null
     for (let attempt = 0; attempt < 2; attempt++) {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -231,13 +284,12 @@ export class CoinGeckoClient {
         const body = await res.text()
         if (res.status >= 500 && attempt === 0) continue
         return { status: res.status, body }
-      } catch (error) {
-        lastError = error
+      } catch {
+        // Timeout or network error: tried once more, then reported as unavailable.
       } finally {
         clearTimeout(timer)
       }
     }
-    void lastError
     return { status: 0, body: '' }
   }
 
@@ -250,6 +302,8 @@ export class CoinGeckoClient {
     const cacheKey = cacheKeyOf(path, opts.query)
     const fromMemory = memoryGet(cacheKey)
     if (fromMemory?.fresh) return { ok: true, data: JSON.parse(fromMemory.body) as T, cached: true }
+    const miss = negative.get(cacheKey)
+    if (miss && miss.until > Date.now()) return { ok: false, state: miss.state, status: miss.status }
 
     const pending = inflight.get(cacheKey)
     if (pending && Date.now() - pending.started < INFLIGHT_MAX_MS) return pending.work as Promise<UpstreamResult<T>>
@@ -294,6 +348,13 @@ export class CoinGeckoClient {
       }
     }
 
+    // CoinGecko said "slow down" a moment ago: what is already cached is served instead of asking again.
+    if (learned.cooldownUntil > Date.now()) {
+      const stale = serveStale()
+      if (stale) return stale
+    }
+    if (!(await this.takeToken())) return serveStale() ?? { ok: false, state: 'rate_limited', status: 0 }
+
     const timeoutMs = opts.timeoutMs ?? 9000
     const isOnchain = path.startsWith('/onchain/')
     const keylessOnchainFallback = !this.apiKey && this.allowPublicFallback && isOnchain && !this.baseOverride
@@ -324,6 +385,11 @@ export class CoinGeckoClient {
     if (outcome.status !== 200) {
       // Upstream bodies are classified and dropped — they are never forwarded to clients.
       const state = classifyFailure(outcome.status, outcome.body)
+      if (state === 'rate_limited') learned.cooldownUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS
+      if (state === 'not_found' || state === 'not_tracked') {
+        if (negative.size >= NEGATIVE_MAX) negative.clear()
+        negative.set(cacheKey, { state, status: outcome.status, until: Date.now() + NEGATIVE_TTL_MS })
+      }
       const transient = state === 'rate_limited' || state === 'unavailable'
       return (transient ? serveStale() : null) ?? { ok: false, state, status: outcome.status }
     }

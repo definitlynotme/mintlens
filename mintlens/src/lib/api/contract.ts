@@ -25,8 +25,10 @@ export const ATTRIBUTION: Attribution = {
   geckoterminal: { label: 'On-chain data provided by GeckoTerminal', url: 'https://www.geckoterminal.com' },
 }
 
-/** Per-upstream status so the app can show honest "data coverage". */
 /**
+ * Per-upstream status so the app can show honest "data coverage".
+ *
+ * `not_found`: the source answered, but had nothing usable for this token (no holder table yet, for example).
  * `not_tracked`: CoinGecko answered that it does not collect this data for the pool's DEX
  * (liquidity events exist for some Solana DEXes only). Nothing failed and nothing will change on a retry.
  */
@@ -71,7 +73,7 @@ export interface RiskResult {
   checks: RiskCheck[]
   /** Flags that force DANGER regardless of score. */
   criticalFlags: string[]
-  /** How many of the tracked signals were actually available. */
+  /** How many of the tracked signals were actually available. Never counts a signal listed in `gaps`. */
   coverage: { available: number; total: number }
   /**
    * True when evidence a low-risk verdict depends on could not be read (rate limit, timeout,
@@ -83,6 +85,12 @@ export interface RiskResult {
   haptic: 'safe' | 'caution' | 'danger'
   requiresOverride: boolean
   recommendedSlippageBps: number
+  /**
+   * True when the allowances for established projects applied: listed on CoinGecko, trading for at least
+   * 30 days and at least $100K of liquidity. Issuer powers (mint, freeze) are expected on such tokens.
+   * GeckoTerminal verification alone never makes a token trusted.
+   */
+  trusted?: boolean
 }
 
 export interface TokenIdentity {
@@ -92,7 +100,10 @@ export interface TokenIdentity {
   decimals: number | null
   imageUrl: string | null
   coingeckoCoinId: string | null
+  /** Listed on CoinGecko (the token has a CoinGecko coin page). */
   verified: boolean
+  /** The project's token info is verified on GeckoTerminal. Says nothing about the token's safety. */
+  gtVerified?: boolean
   description: string | null
   websites: string[]
   twitter: string | null
@@ -107,10 +118,18 @@ export interface MarketSummary {
   fdvUsd: number | null
   marketCapUsd: number | null
   volume24hUsd: number | null
-  /** Total DEX reserve across the token's pools, as reported by CoinGecko (`total_reserve_in_usd`). */
+  /**
+   * The token's DEX liquidity as CoinGecko reports it for the token (`total_reserve_in_usd`).
+   * Null when CoinGecko did not report it; never estimated from pool reserves.
+   */
   liquidityUsd: number | null
   poolCount: number
   oldestPoolAgeHours: number | null
+  /**
+   * True when CoinGecko listed a full page of pools: the oldest pool it showed is then not necessarily the
+   * token's first one, so `oldestPoolAgeHours` is only a lower bound ("at least").
+   */
+  oldestPoolAgeIsLowerBound?: boolean
 }
 
 export interface GtScoreDetails {
@@ -126,6 +145,8 @@ export interface Token2022Extension {
   label: string
   severity: RiskSeverity
   detail: string
+  /** `transfer_fee` only: the highest fee the mint is configured with, in basis points. */
+  feeBps?: number
 }
 
 export interface SecuritySummary {
@@ -210,6 +231,11 @@ export interface LiquiditySummary {
   removedUsd: number
   /** Net liquidity removed in the last 24h as a share of the pool before the removals, in percent. */
   drainPct: number | null
+  /**
+   * Hours of history `addedUsd`, `removedUsd` and `drainPct` cover: 24, or less when CoinGecko's latest
+   * 50 events all fall inside the last day.
+   */
+  windowHours?: number
 }
 
 export interface TraderRow {
@@ -316,6 +342,11 @@ export interface RadarResponse {
   fresh: PoolCard[]
   /** Trending pools that passed CoinGecko's megafilter safety checks (Analyst plan). */
   vetted: PoolCard[] | null
+  /**
+   * Why `vetted` is what it is: `ok` when the list came back; `plan_restricted` when this server's CoinGecko
+   * plan has no megafilter; `rate_limited` / `unavailable` when it did not answer this time (worth a retry).
+   */
+  vettedState?: SourceState
   skr: SkrSpotlight | null
   stocks: RwaCard[]
   attribution: Attribution
@@ -361,6 +392,11 @@ export interface RwaDetailResponse {
   solanaTokens: RwaSolanaToken[]
   otherChains: { chain: string; symbol: string; issuer: string | null }[]
   venues: RwaVenue[] | null
+  /**
+   * State of the venue list (CoinGecko RWA tickers, Analyst plan): `plan_restricted` when this server's plan
+   * lacks it; `rate_limited` / `unavailable` when it did not answer this time (worth a retry).
+   */
+  venuesState?: SourceState
   tier: DataTier
   attribution: Attribution
 }
@@ -376,11 +412,29 @@ export interface SearchHit {
   change24hPct: number | null
   topPool: string
   dex: string
+  /** Listed on CoinGecko. Unlisted hits carry no liquidity figure: a single pool's reserve would overstate it. */
+  verified?: boolean
+}
+
+/** What an address-shaped query turned out to be. */
+export interface SearchAddressMatch {
+  /** `token`: the query is a token mint. `pool`: it is a liquidity pool address. */
+  kind: 'token' | 'pool'
+  /** The token to open, correctly cased. For a pool, the side that is not a quote currency (SOL, USDC, USDT, ...). */
+  mint: string
+  /** For `kind: 'pool'`: the pool address, correctly cased. */
+  pool?: string
 }
 
 export interface SearchResponse {
   query: string
   hits: SearchHit[]
+  /**
+   * Set when the query is address-shaped (32–44 characters of `[1-9A-Za-z]`, any case) and equals, ignoring case, a
+   * token mint or a pool address CoinGecko knows. Share links from some sites (DexScreener) lowercase the address;
+   * this is the real one, and `hits[0]` is that token. Absent when the query is not an address or matched nothing.
+   */
+  addressMatch?: SearchAddressMatch
   attribution: Attribution
 }
 
@@ -429,6 +483,16 @@ export interface WalletAuditResponse {
     tokensTraded: number | null
     tokens: WalletPnlToken[]
   } | null
+  /**
+   * CoinGecko's wallet-balances endpoint: `ok` when `source` is `coingecko`; otherwise why the audit fell back to
+   * Solana RPC (`plan_restricted` = needs the Analyst plan; `rate_limited` / `unavailable` = did not answer this time).
+   */
+  balancesState?: SourceState
+  /**
+   * CoinGecko's wallet PnL endpoint, with the same states: `plan_restricted` when this server's plan has no PnL;
+   * `rate_limited` / `unavailable` when it did not answer this time (worth a retry).
+   */
+  pnlState?: SourceState
   attribution: Attribution
 }
 
@@ -448,13 +512,21 @@ export interface AlertRule {
   imageUrl: string | null
   type: AlertType
   threshold: number
-  /** Snapshot taken when the rule was created; drop/worsen rules compare against it. */
+  /**
+   * Snapshot taken when the rule was created; drop/worsen rules compare against it. Liquidity-drop and
+   * verdict rules take a new baseline each time they fire, so the same drop is not reported twice.
+   */
   baseline: { priceUsd: number | null; liquidityUsd: number | null; verdict: RiskVerdict | null }
   enabled: boolean
   createdAt: string
   lastCheckedAt: string | null
   lastTriggeredAt: string | null
   lastValue: number | null
+  /**
+   * False after the rule fired, until its condition has clearly cleared again: a rule alerts once per
+   * crossing, not on every check while the condition holds.
+   */
+  armed?: boolean
 }
 
 export interface AlertEvent {
@@ -523,7 +595,10 @@ export interface SwapQuoteResponse {
   outUsd: number | null
   route: string[]
   guard: SwapGuard
-  /** Opaque Jupiter quote, passed back unchanged to /v1/swap/build. */
+  /**
+   * Opaque Jupiter quote carrying a MintLens seal, passed back unchanged to /v1/swap/build. An edited quote is
+   * refused (403 `quote_tampered`), and so is one older than five minutes (410 `quote_expired`).
+   */
   quote: unknown
   attribution: Attribution
 }
@@ -562,6 +637,8 @@ export interface HealthResponse {
     alertsStorage: 'kv' | 'memory'
     sponsoredStamps: boolean
     swap: boolean
+    /** False when the server has no session secret: sign-in, alerts, stamps and swaps answer 503. */
+    sessions?: boolean
   }
   attribution: Attribution
   time: string
@@ -570,4 +647,9 @@ export interface HealthResponse {
 export interface ApiError {
   error: string
   code?: string
+  /**
+   * Only on a 404 from `/v1/xray/:address` when the address is a liquidity pool (what DexScreener-style links
+   * share): the token that pool trades, so the app can open its X-Ray instead.
+   */
+  pool?: { mint: string; symbol: string }
 }

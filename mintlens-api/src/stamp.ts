@@ -19,13 +19,14 @@ import {
   type Ed25519Signer,
 } from './solana.ts'
 import { getStore } from './store.ts'
-import { HttpError } from './util.ts'
+import { HttpError, timingSafeEqual } from './util.ts'
 import { recentXRay } from './xray.ts'
 
 type Cluster = 'devnet' | 'mainnet'
 
 const TICKET_TTL_SECONDS = 180
 const SPONSORED_PER_DAY = 12
+const GLOBAL_SPONSORED_PER_DAY = 200
 const MIN_RELAYER_LAMPORTS = 200_000
 
 let cachedRelayer: { secret: string; signer: Ed25519Signer } | null = null
@@ -92,6 +93,52 @@ async function ticketFor(ctx: Ctx, message: Uint8Array, expiry: number): Promise
   return `${expiry}.${bytesToBase64Url(tag)}`
 }
 
+interface StampQuota {
+  total: number
+  wallets: Record<string, number>
+}
+
+const quotaKey = (day: string) => `stamp-quota:${day}`
+const utcDay = () => new Date().toISOString().slice(0, 10)
+
+function globalCap(ctx: Ctx): number {
+  const configured = Number(ctx.env.STAMP_GLOBAL_DAILY_CAP)
+  return ctx.env.STAMP_GLOBAL_DAILY_CAP !== undefined && Number.isFinite(configured) && configured >= 0 ? Math.floor(configured) : GLOBAL_SPONSORED_PER_DAY
+}
+
+/** Today's sponsored stamps (one key per UTC day). Null when storage cannot be read right now. */
+async function readQuota(ctx: Ctx, day: string): Promise<StampQuota | null> {
+  try {
+    const raw = await getStore(ctx.env).get(quotaKey(day))
+    if (raw === null) return { total: 0, wallets: {} }
+    const parsed = JSON.parse(raw) as Partial<StampQuota>
+    return { total: Number(parsed.total) || 0, wallets: parsed.wallets && typeof parsed.wallets === 'object' ? parsed.wallets : {} }
+  } catch (error) {
+    console.error('mintlens-api stamp quota read failed:', error instanceof Error ? error.message : 'unknown')
+    return null
+  }
+}
+
+/** Unknown (storage trouble) counts as allowed: devnet fees are free, a missed count is harmless. */
+function quotaAllows(ctx: Ctx, quota: StampQuota | null, wallet: string): boolean {
+  if (quota === null) return true
+  return (quota.wallets[wallet] ?? 0) < SPONSORED_PER_DAY && quota.total < globalCap(ctx)
+}
+
+/** A sponsored stamp is counted once it has actually been sent: one write per stamp, none for self-paid ones. */
+async function countSponsored(ctx: Ctx, wallet: string): Promise<void> {
+  const day = utcDay()
+  const quota = await readQuota(ctx, day)
+  if (quota === null) return
+  quota.total += 1
+  quota.wallets[wallet] = (quota.wallets[wallet] ?? 0) + 1
+  try {
+    await getStore(ctx.env).put(quotaKey(day), JSON.stringify(quota), 36 * 3600)
+  } catch (error) {
+    console.error('mintlens-api stamp quota write failed:', error instanceof Error ? error.message : 'unknown')
+  }
+}
+
 /** A screening result is never a promise that a token is safe, so the on-chain record says "low risk", not "safe". */
 const MEMO_VERDICT: Record<RiskVerdict, string> = { SAFE: 'LOW RISK', CAUTION: 'CAUTION', DANGER: 'HIGH RISK', UNKNOWN: 'UNKNOWN' }
 
@@ -119,15 +166,10 @@ export async function prepareStamp(ctx: Ctx, body: { wallet?: unknown; mint?: un
   let feePayer = wallet
   if (cluster === 'devnet' && body.selfPay !== true) {
     const relayer = await loadRelayer(ctx)
-    if (relayer && relayer.address !== wallet && (await relayerFunded(ctx, relayer))) {
-      const store = getStore(ctx.env)
-      const quotaKey = `stamp-quota:${wallet}:${new Date().toISOString().slice(0, 10)}`
-      const used = Number((await store.get(quotaKey)) ?? '0')
-      if (used < SPONSORED_PER_DAY) {
-        await store.put(quotaKey, String(used + 1), 36 * 3600)
-        sponsored = true
-        feePayer = relayer.address
-      }
+    // Only read here: a stamp counts against the daily limits once it is actually sent.
+    if (relayer && relayer.address !== wallet && (await relayerFunded(ctx, relayer)) && quotaAllows(ctx, await readQuota(ctx, utcDay()), wallet)) {
+      sponsored = true
+      feePayer = relayer.address
     }
   }
 
@@ -170,7 +212,7 @@ export async function submitStamp(ctx: Ctx, body: { transaction?: unknown; ticke
   const [expiryRaw] = body.ticket.split('.')
   const expiry = Number(expiryRaw)
   if (!Number.isFinite(expiry) || expiry * 1000 < Date.now()) throw new HttpError(410, 'This stamp expired. Prepare a new one.', 'ticket_expired')
-  if ((await ticketFor(ctx, message, expiry)) !== body.ticket) throw new HttpError(403, 'Transaction does not match the prepared stamp', 'ticket_mismatch')
+  if (!timingSafeEqual(await ticketFor(ctx, message, expiry), body.ticket)) throw new HttpError(403, 'Transaction does not match the prepared stamp', 'ticket_mismatch')
 
   // Sponsored layout: header [2, 1, 1], account keys [relayer, user, memo program].
   if (signatures.length !== 2 || message.length < 4 + 96 || message[0] !== 2 || message[3] !== 3) throw new HttpError(400, 'Unexpected transaction layout', 'bad_transaction')
@@ -178,6 +220,11 @@ export async function submitStamp(ctx: Ctx, body: { transaction?: unknown; ticke
   const userKey = message.slice(36, 68)
   if (encodeBase58(feePayerKey) !== relayer.address) throw new HttpError(403, 'Transaction is not payable by this relayer', 'ticket_mismatch')
   if (!(await verifyEd25519(userKey, message, signatures[1]))) throw new HttpError(401, 'Wallet signature is missing or invalid', 'bad_signature')
+  const user = encodeBase58(userKey)
+  // Tickets prepared while under the limit must not all be cashed in at once.
+  if (!quotaAllows(ctx, await readQuota(ctx, utcDay()), user)) {
+    throw new HttpError(429, 'Daily limit of sponsored stamps reached. Stamp with your own SOL instead.', 'stamp_quota')
+  }
 
   const relayerSignature = await relayer.sign(message)
   if (bytesEqual(relayerSignature, new Uint8Array(64))) throw new HttpError(500, 'Relayer failed to sign', 'relayer_error')
@@ -187,11 +234,13 @@ export async function submitStamp(ctx: Ctx, body: { transaction?: unknown; ticke
   if ('error' in sent) {
     // A node that timed out may still have forwarded the transaction; the next node then reports it as a duplicate. It landed.
     if (/already been processed/i.test(sent.error)) {
+      await countSponsored(ctx, user)
       const signature = encodeBase58(relayerSignature)
       return { signature, cluster: 'devnet', explorerUrl: explorerTxUrl(signature, 'devnet') }
     }
     const expired = /blockhash/i.test(sent.error)
     throw new HttpError(expired ? 410 : 502, expired ? 'This stamp expired. Prepare a new one.' : 'Solana devnet rejected the transaction. Try again.', expired ? 'ticket_expired' : 'send_failed')
   }
+  await countSponsored(ctx, user)
   return { signature: sent.result, cluster: 'devnet', explorerUrl: explorerTxUrl(sent.result, 'devnet') }
 }

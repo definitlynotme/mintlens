@@ -1,6 +1,7 @@
 import { ATTRIBUTION } from './contract.ts'
 
 const UPDATED = 'December 7, 2026'
+const TERMS_UPDATED = 'December 8, 2026'
 
 function shell(title: string, body: string): string {
   return `<!doctype html>
@@ -115,7 +116,7 @@ export function termsPage(): string {
   return shell(
     'Terms of Use',
     `<h1>Terms of Use</h1>
-<p class="muted">Last updated ${UPDATED}</p>
+<p class="muted">Last updated ${TERMS_UPDATED}</p>
 
 <h2>What MintLens is</h2>
 <p>MintLens is an information tool. It summarises publicly available market and on-chain data about Solana tokens into a risk verdict. It is provided free of charge, as is.</p>
@@ -134,6 +135,9 @@ export function termsPage(): string {
 
 <h2>No warranty and limitation of liability</h2>
 <p>MintLens is provided "as is" without warranties of any kind. To the maximum extent permitted by law, the authors are not liable for any loss or damage arising from use of the app or reliance on its output.</p>
+
+<h2>Solana dApp Store</h2>
+<p>These terms are between you and the authors of MintLens only: Solana Mobile is not a party to them and is not responsible for MintLens or its content.</p>
 
 <h2>Changes</h2>
 <p>These terms may be updated; the current version is always available at this address.</p>`,
