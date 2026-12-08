@@ -1,28 +1,60 @@
 {
   "expo": {
+    "name": "MintLens",
+    "slug": "mintlens",
+    "description": "Scan any Solana token and get a CoinGecko-powered risk verdict in seconds. Rug-watch alerts, wallet audit and guarded swaps for the long tail.",
+    "version": "1.0.0",
+    "scheme": "mintlens",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#05080F",
+    "icon": "./assets/images/icon.png",
     "android": {
+      "package": "com.mintlens.app",
+      "versionCode": 1,
+      "allowBackup": false,
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#070B14",
         "backgroundImage": "./assets/images/android-icon-background.png",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
-      "blockedPermissions": ["android.permission.SYSTEM_ALERT_WINDOW"],
-      "package": "com.mintlens.app",
-      "versionCode": 1,
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.VIBRATE"
+      ],
+      "blockedPermissions": [
+        "android.permission.SYSTEM_ALERT_WINDOW",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE",
+        "com.sec.android.provider.badge.permission.READ",
+        "com.sec.android.provider.badge.permission.WRITE",
+        "com.htc.launcher.permission.READ_SETTINGS",
+        "com.htc.launcher.permission.UPDATE_SHORTCUT",
+        "com.sonyericsson.home.permission.BROADCAST_BADGE",
+        "com.sonymobile.home.permission.PROVIDER_INSERT_BADGE",
+        "com.anddoes.launcher.permission.UPDATE_COUNT",
+        "com.majeur.launcher.permission.UPDATE_BADGE",
+        "com.huawei.android.launcher.permission.CHANGE_BADGE",
+        "com.huawei.android.launcher.permission.READ_SETTINGS",
+        "com.huawei.android.launcher.permission.WRITE_SETTINGS",
+        "android.permission.READ_APP_BADGE",
+        "com.oppo.launcher.permission.READ_SETTINGS",
+        "com.oppo.launcher.permission.WRITE_SETTINGS",
+        "me.everything.badger.permission.BADGE_COUNT_READ",
+        "me.everything.badger.permission.BADGE_COUNT_WRITE"
+      ],
       "predictiveBackGestureEnabled": false
+    },
+    "ios": {
+      "icon": "./assets/expo.icon"
     },
     "experiments": {
       "reactCompiler": true,
       "typedRoutes": true
     },
-    "icon": "./assets/images/icon.png",
-    "ios": {
-      "icon": "./assets/expo.icon"
-    },
-    "name": "MintLens",
-    "version": "1.0.0",
-    "orientation": "portrait",
     "plugins": [
       [
         "expo-dev-client",
@@ -37,18 +69,37 @@
         {
           "android": {
             "image": "./assets/images/splash-icon.png",
-            "imageWidth": 76
+            "imageWidth": 120
           },
-          "backgroundColor": "#208AEF"
+          "backgroundColor": "#05080F"
         }
       ],
       "expo-status-bar",
       "expo-font",
-      "./plugins/with-windows-short-cxx"
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "MintLens uses the camera to scan token QR codes and Solana Pay links.",
+          "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/notification-icon.png",
+          "color": "#3DF5B6",
+          "defaultChannel": "watchdogs"
+        }
+      ],
+      "expo-image",
+      "expo-sharing",
+      "expo-background-task",
+      "./plugins/with-windows-short-cxx",
+      "./plugins/with-share-intent",
+      "./plugins/with-optional-camera",
+      "./plugins/with-network-security",
+      "./plugins/with-release-build"
     ],
-    "scheme": "mintlens",
-    "slug": "mintlens",
-    "userInterfaceStyle": "automatic",
     "web": {
       "favicon": "./assets/images/favicon.png",
       "output": "static"

@@ -1,4 +1,15 @@
-const { withProjectBuildGradle, withAppBuildGradle } = require('expo/config-plugins')
+/**
+ * Windows-only build fixes for deep native source paths (MAX_PATH).
+ *
+ * - Every module builds with CMake 3.31.6, whose Ninja handles long paths (AGP's default
+ *   CMake 3.22.1 does not). This uses Expo's own `android.cmakeVersion` switch.
+ * - CMake staging directories move to a short path under the temp directory.
+ *
+ * On macOS and Linux this plugin changes nothing that matters: the Gradle snippets check the OS.
+ */
+const { withProjectBuildGradle, withAppBuildGradle, withGradleProperties } = require('expo/config-plugins')
+
+const CMAKE_VERSION = '3.31.6'
 
 const SUBPROJECTS_MARKER = '// @mintlens-windows-short-cxx'
 const SUBPROJECTS_SNIPPET = `
@@ -63,6 +74,15 @@ module.exports = function withWindowsShortCxx(config) {
     }
     return cfg
   })
+
+  if (process.platform === 'win32') {
+    config = withGradleProperties(config, (cfg) => {
+      const existing = cfg.modResults.find((item) => item.type === 'property' && item.key === 'android.cmakeVersion')
+      if (existing) existing.value = CMAKE_VERSION
+      else cfg.modResults.push({ type: 'property', key: 'android.cmakeVersion', value: CMAKE_VERSION })
+      return cfg
+    })
+  }
 
   return config
 }

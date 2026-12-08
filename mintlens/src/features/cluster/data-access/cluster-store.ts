@@ -37,6 +37,11 @@ interface StoredClusterState {
 
 const DEFAULT_CLUSTER_ID = 'solana:devnet' as SolanaClusterId
 
+/**
+ * MintLens ships with two networks. Devnet is the default so that anyone testing the
+ * app (including with the Solana Fake Wallet) signs real transactions without real
+ * funds; Mainnet is one tap away for swaps. Market data is always mainnet.
+ */
 export const DEFAULT_CLUSTERS = [
   {
     id: 'solana:devnet' as SolanaClusterId,
@@ -44,19 +49,9 @@ export const DEFAULT_CLUSTERS = [
     url: 'https://api.devnet.solana.com',
   },
   {
-    id: 'solana:testnet' as SolanaClusterId,
-    label: 'Testnet',
-    url: 'https://api.testnet.solana.com',
-  },
-  {
-    id: 'solana:localnet' as SolanaClusterId,
-    label: 'Localhost',
-    url: '',
-  },
-  {
     id: 'solana:mainnet' as SolanaClusterId,
     label: 'Mainnet',
-    url: '',
+    url: 'https://api.mainnet-beta.solana.com',
   },
 ] as const satisfies readonly Omit<AppCluster, 'isEnabled'>[]
 
@@ -137,7 +132,8 @@ function normalizeState(value: unknown) {
     const storedCluster = stored.clusters?.find((item) => item.id === cluster.id)
     return createAppCluster({
       ...cluster,
-      url: storedCluster?.url ?? cluster.url,
+      // An empty stored URL means "use the built-in endpoint".
+      url: storedCluster?.url?.trim() || cluster.url,
     })
   })
   const fallbackCluster = findFallbackCluster(clusters, stored.clusterId)
