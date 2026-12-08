@@ -16,8 +16,7 @@
     "keygen:relayer": "node scripts/keygen.mjs"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20261201.0",
-    "typescript": "^5.9.0",
+    "typescript": "~6.0.3",
     "wrangler": "^4.0.0"
   }
 }
