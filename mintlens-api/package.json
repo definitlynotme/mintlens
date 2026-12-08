@@ -3,12 +3,17 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Cloudflare Worker backend proxy for MintLens (Solana Seeker + CoinGecko Analyst API). Keeps all API keys server-side.",
+  "description": "Cloudflare Worker data proxy for MintLens (Solana Seeker + CoinGecko API). Every CoinGecko call goes through here so no API key ever ships in the app.",
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
-    "dev": "wrangler dev",
+    "dev": "node scripts/dev.mjs",
+    "dev:wrangler": "wrangler dev",
     "deploy": "wrangler deploy",
     "test": "node --test test/*.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "keygen:relayer": "node scripts/keygen.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20261201.0",

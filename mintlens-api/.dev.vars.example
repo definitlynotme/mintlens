@@ -1,6 +1,20 @@
-# Copy to .dev.vars for local `npx wrangler dev` testing (NEVER commit .dev.vars!)
-COINGECKO_API_KEY=CG-replace-with-your-analyst-api-key
-SESSION_SECRET=replace-with-random-32-byte-hex-secret
-COINGECKO_BASE_URL=https://pro-api.coingecko.com/api/v3
-SOLANA_MAINNET_RPC=https://api.mainnet-beta.solana.com
-JUPITER_QUOTE_URL=https://lite-api.jup.ag/swap/v1/quote
+# Copy to .dev.vars for local development (`npm run dev`). NEVER commit .dev.vars.
+
+# CoinGecko API key. Analyst plan unlocks holders, top traders, liquidity events,
+# wallet PnL and megafilter; a free Demo key still powers the core X-Ray.
+# Leave empty to run keyless against GeckoTerminal's public API (local development only).
+COINGECKO_API_KEY=
+# analyst | demo
+COINGECKO_API_TIER=analyst
+
+# Any long random string. Signs SIWS nonces, session tokens and stamp tickets.
+SESSION_SECRET=replace-with-a-long-random-string
+
+# Optional: devnet fee relayer for gasless verdict stamps (`npm run keygen:relayer`).
+STAMP_RELAYER_SECRET_KEY=
+
+# Optional overrides
+# SOLANA_MAINNET_RPC=https://api.mainnet-beta.solana.com
+# SOLANA_DEVNET_RPC=https://api.devnet.solana.com
+# SIWS_DOMAIN=your-custom-domain.example   (defaults to the host the API is served from)
+# SOURCE_TIMEOUT_MS=4500

@@ -7,3 +7,5 @@ dist/
 !.env.example
 !.dev.vars.example
 *.log
+
+.dev.relayer-address

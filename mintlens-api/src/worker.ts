@@ -1,244 +1,204 @@
-import { issueSessionToken, verifySessionToken, verifySolanaEd25519Signature } from './auth.ts'
-import { createClientFromEnv, fetchTokenXRay, type FetchLike } from './coingecko.ts'
-import { evaluateAlertRule, isValidSolanaAddress } from './scoring.ts'
-import { COINGECKO_ATTRIBUTION, type Env, type WatchdogAlertRule } from './types.ts'
+import { checkAlerts, createAlert, deleteAlert, eventsSince, listAlerts, runScheduledChecks, sendTestAlert, updateAlert } from './alerts.ts'
+import { issueNonce, requireSession, verifySignIn } from './auth.ts'
+import { ATTRIBUTION, type HealthResponse } from './contract.ts'
+import { createCtx, memo, type Ctx } from './ctx.ts'
+import type { Env } from './env.ts'
+import { ICON_PNG_BASE64 } from './icon.ts'
+import { landingPage, privacyPage, termsPage } from './pages.ts'
+import { buildRadar, buildRwaDetail, buildSearch, parseDuration } from './market.ts'
+import { prepareStamp, relayerStatus, sponsorshipAvailable, submitStamp } from './stamp.ts'
+import { base64ToBytes, probeRpc } from './solana.ts'
+import { getStore } from './store.ts'
+import { buildSwapQuote, buildSwapTransaction } from './swap.ts'
+import type { FetchLike } from './upstream.ts'
+import { HttpError, cachedJson, errorJson, json, preflight, readJsonBody } from './util.ts'
+import { buildWalletAudit } from './wallet.ts'
+import { buildOhlcv, buildXRay, isSettled, parseRange } from './xray.ts'
 
-const ALLOWED_TIMEFRAMES = new Set(['minute', 'hour', 'day'])
-const SKR_MINT_PLACEHOLDER = 'SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3'
+export const VERSION = '1.0.0'
 
-const memoryAlerts = new Map<string, WatchdogAlertRule[]>()
+interface ExecutionContextLike {
+  waitUntil(work: Promise<unknown>): void
+}
 
-function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-      'Cache-Control': status === 200 ? 'public, max-age=15' : 'no-store',
-      ...extraHeaders,
-    },
+// ── Best-effort per-isolate rate limiting (protects the upstream CoinGecko quota) ──
+const buckets = new Map<string, { count: number; resetAt: number }>()
+
+function rateLimit(key: string, limit: number, windowMs: number): number | null {
+  const now = Date.now()
+  const bucket = buckets.get(key)
+  if (!bucket || bucket.resetAt <= now) {
+    if (buckets.size > 5000) buckets.clear()
+    buckets.set(key, { count: 1, resetAt: now + windowMs })
+    return null
+  }
+  bucket.count++
+  return bucket.count > limit ? Math.ceil((bucket.resetAt - now) / 1000) : null
+}
+
+export function resetRateLimitsForTests(): void {
+  buckets.clear()
+}
+
+function clientKey(request: Request): string {
+  return request.headers.get('CF-Connecting-IP') ?? request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ?? 'local'
+}
+
+function html(body: string): Response {
+  return new Response(body, {
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'X-Content-Type-Options': 'nosniff' },
   })
 }
 
-async function listAlerts(env: Env, wallet: string): Promise<WatchdogAlertRule[]> {
-  if (env.ALERTS_KV) {
-    const raw = (await env.ALERTS_KV.get(`alerts:${wallet}`, 'json')) as WatchdogAlertRule[] | null
-    return Array.isArray(raw) ? raw : []
+async function health(ctx: Ctx): Promise<HealthResponse> {
+  return {
+    status: 'ok',
+    service: 'mintlens-api',
+    version: VERSION,
+    tier: ctx.cg.tier,
+    features: {
+      analyst: ctx.cg.tier === 'analyst',
+      alertsStorage: getStore(ctx.env).kind,
+      sponsoredStamps: await sponsorshipAvailable(ctx),
+      swap: true,
+    },
+    attribution: ATTRIBUTION,
+    time: new Date().toISOString(),
   }
-  return memoryAlerts.get(wallet) ?? []
 }
 
-async function saveAlerts(env: Env, wallet: string, rules: WatchdogAlertRule[]): Promise<void> {
-  if (env.ALERTS_KV) {
-    await env.ALERTS_KV.put(`alerts:${wallet}`, JSON.stringify(rules))
-    return
-  }
-  memoryAlerts.set(wallet, rules)
+/**
+ * Operator diagnostics: which Solana RPC endpoints this deployment can actually reach, and why
+ * sponsored stamps are (not) on offer. Reports hosts only, never a full RPC URL, and is cached
+ * so that asking often cannot be used to spend the endpoints' request budget.
+ */
+async function rpcStatus(ctx: Ctx): Promise<unknown> {
+  return memo('rpc-status', 30_000, async () => {
+    const [mainnet, devnet] = await Promise.all([probeRpc(ctx.env, ctx.fetchFn, 'mainnet'), probeRpc(ctx.env, ctx.fetchFn, 'devnet')])
+    return { mainnet, devnet, stampRelayer: await relayerStatus(ctx), time: new Date().toISOString() }
+  })
 }
 
-export async function handleRequest(
-  request: Request,
-  env: Env,
-  fetchFn?: FetchLike,
-): Promise<Response> {
-  if (request.method === 'OPTIONS') {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-      },
-    })
-  }
+const CERT_FINGERPRINT = /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/
 
+/**
+ * Digital Asset Links statement. The app presents this origin as its Mobile Wallet Adapter
+ * identity; with this file a wallet can confirm that the APK asking for authorization was
+ * signed by the same people who run the origin, and show it as verified.
+ */
+export function assetLinks(env: Env): unknown[] {
+  const fingerprints = (env.ANDROID_CERT_SHA256 ?? '')
+    .split(',')
+    .map((value) => value.trim().toUpperCase())
+    .filter((value) => CERT_FINGERPRINT.test(value))
+  if (fingerprints.length === 0) return []
+  return [
+    {
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: { namespace: 'android_app', package_name: env.ANDROID_PACKAGE?.trim() || 'com.mintlens.app', sha256_cert_fingerprints: fingerprints },
+    },
+  ]
+}
+
+async function route(request: Request, ctx: Ctx): Promise<Response> {
   const url = new URL(request.url)
+  const method = request.method.toUpperCase()
   const path = url.pathname.replace(/\/+$/, '') || '/'
-  const client = createClientFromEnv(env, fetchFn)
+  const seg = path.split('/').filter(Boolean)
 
-  if (request.method === 'GET' && path === '/v1/health') {
-    return jsonResponse({
-      status: 'ok',
-      service: 'mintlens-api',
-      coingeckoConfigured: Boolean(env.COINGECKO_API_KEY),
-      attribution: COINGECKO_ATTRIBUTION,
-      timestamp: new Date().toISOString(),
+  if (method === 'GET' && path === '/') return html(landingPage())
+  if (method === 'GET' && path === '/privacy') return html(privacyPage())
+  if (method === 'GET' && path === '/terms') return html(termsPage())
+  if (method === 'GET' && (path === '/icon.png' || path === '/favicon.ico')) {
+    return new Response(base64ToBytes(ICON_PNG_BASE64).buffer as ArrayBuffer, { headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' } })
+  }
+  if (method === 'GET' && path === '/.well-known/assetlinks.json') {
+    // Wallets compare the media type literally: a `; charset=…` suffix or a redirect fails verification.
+    return new Response(JSON.stringify(assetLinks(ctx.env)), {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300', 'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff' },
     })
   }
+  if (seg[0] !== 'v1') return errorJson(404, 'Not found', 'not_found')
 
-  // GET /v1/xray/:mint
-  const xrayMatch = path.match(/^\/v1\/xray\/([^/]+)$/)
-  if (request.method === 'GET' && xrayMatch) {
-    const mint = xrayMatch[1]
-    if (!isValidSolanaAddress(mint)) {
-      return jsonResponse({ error: 'Invalid Solana mint address' }, 400)
+  const ip = clientKey(request)
+  const writes = method !== 'GET'
+  const retryAfter = rateLimit(`${writes ? 'w' : 'r'}:${ip}`, writes ? 40 : 180, 60_000)
+  if (retryAfter !== null) return errorJson(429, 'Too many requests. Slow down a little.', 'rate_limited', { 'Retry-After': String(retryAfter) })
+
+  // ── Public market data (all backed by CoinGecko) ──
+  if (method === 'GET') {
+    if (path === '/v1/health') return json(await health(ctx), 200, { 'Cache-Control': 'no-store' })
+    if (path === '/v1/health/rpc') return json(await rpcStatus(ctx), 200, { 'Cache-Control': 'no-store' })
+
+    if (seg[1] === 'xray' && seg.length === 3) {
+      const xray = await buildXRay(ctx, seg[2])
+      // A scan that is still missing a slow source is not worth keeping: the app asks again a few seconds later.
+      return xray ? cachedJson(xray, isSettled(xray) ? 15 : 2) : errorJson(404, 'No token found at this address', 'not_found')
     }
-    const data = await fetchTokenXRay(client, mint)
-    return jsonResponse(data, 200, { 'Cache-Control': 'public, max-age=30' })
-  }
-
-  // GET /v1/ohlcv/:mint?tf=hour&aggregate=1&limit=48
-  const ohlcvMatch = path.match(/^\/v1\/ohlcv\/([^/]+)$/)
-  if (request.method === 'GET' && ohlcvMatch) {
-    const mint = ohlcvMatch[1]
-    if (!isValidSolanaAddress(mint)) {
-      return jsonResponse({ error: 'Invalid Solana mint address' }, 400)
+    if (seg[1] === 'ohlcv' && seg.length === 3) {
+      return cachedJson(await buildOhlcv(ctx, seg[2], parseRange(url.searchParams.get('range')), url.searchParams.get('pool')), 20)
     }
-    const tf = url.searchParams.get('tf') || 'hour'
-    if (!ALLOWED_TIMEFRAMES.has(tf)) {
-      return jsonResponse({ error: 'Invalid timeframe (use minute, hour, or day)' }, 400)
+    if (path === '/v1/radar') return cachedJson(await buildRadar(ctx, parseDuration(url.searchParams.get('duration'))), 30)
+    if (seg[1] === 'rwa' && seg.length === 3) {
+      const detail = await buildRwaDetail(ctx, seg[2])
+      return detail ? cachedJson(detail, 120) : errorJson(404, 'Unknown tokenized asset', 'not_found')
     }
-    const aggregate = Number(url.searchParams.get('aggregate') || '1')
-    const limit = Math.min(100, Math.max(10, Number(url.searchParams.get('limit') || '48')))
-    const raw = await client.getJson<Record<string, any>>(
-      `/onchain/networks/solana/tokens/${mint}/ohlcv/${tf}`,
-      { aggregate, limit },
-    )
-    const candles = raw?.data?.attributes?.ohlcv_list ?? []
-    return jsonResponse({
-      mint,
-      timeframe: tf,
-      candles,
-      attribution: COINGECKO_ATTRIBUTION,
-    })
-  }
+    if (path === '/v1/search') return cachedJson(await buildSearch(ctx, url.searchParams.get('q') ?? ''), 60)
+    if (seg[1] === 'wallet' && seg.length === 3) return json(await buildWalletAudit(ctx, seg[2]), 200, { 'Cache-Control': 'private, max-age=20' })
+    if (path === '/v1/swap/quote') return json(await buildSwapQuote(ctx, url.searchParams), 200, { 'Cache-Control': 'no-store' })
 
-  // GET /v1/radar
-  if (request.method === 'GET' && path === '/v1/radar') {
-    const [trending, newPools, rwas, skrToken] = await Promise.all([
-      client.getJson<Record<string, any>>('/onchain/networks/solana/trending_pools', { page: 1 }),
-      client.getJson<Record<string, any>>('/onchain/networks/solana/new_pools', { page: 1 }),
-      client.getJson<Record<string, any>>('/rwas/markets', { per_page: 12, page: 1 }),
-      client.getJson<Record<string, any>>(`/onchain/networks/solana/tokens/${SKR_MINT_PLACEHOLDER}`),
-    ])
-
-    return jsonResponse(
-      {
-        fetchedAt: new Date().toISOString(),
-        trendingPools: Array.isArray(trending?.data) ? trending.data.slice(0, 15) : [],
-        newPools: Array.isArray(newPools?.data) ? newPools.data.slice(0, 15) : [],
-        rwaMarkets: Array.isArray(rwas) ? rwas.slice(0, 12) : [],
-        skrSpotlight: skrToken?.data ?? null,
-        attribution: COINGECKO_ATTRIBUTION,
-      },
-      200,
-      { 'Cache-Control': 'public, max-age=30' },
-    )
-  }
-
-  // GET /v1/wallet/:pubkey
-  const walletMatch = path.match(/^\/v1\/wallet\/([^/]+)$/)
-  if (request.method === 'GET' && walletMatch) {
-    const pubkey = walletMatch[1]
-    if (!isValidSolanaAddress(pubkey)) {
-      return jsonResponse({ error: 'Invalid Solana wallet address' }, 400)
-    }
-    const [balances, pnl] = await Promise.all([
-      client.getJson<Record<string, any>>(`/onchain/wallets/${pubkey}/balances`),
-      client.getJson<Record<string, any>>(`/onchain/wallets/${pubkey}/pnl`),
-    ])
-    return jsonResponse({
-      wallet: pubkey,
-      balances: balances?.data ?? [],
-      pnl: pnl?.data ?? null,
-      attribution: COINGECKO_ATTRIBUTION,
-    })
-  }
-
-  // POST /v1/auth/siws
-  if (request.method === 'POST' && path === '/v1/auth/siws') {
-    const body = (await request.json().catch(() => null)) as {
-      wallet?: string
-      message?: string
-      signatureBase64?: string
-    } | null
-    if (!body?.wallet || !body.message || !body.signatureBase64) {
-      return jsonResponse({ error: 'wallet, message, and signatureBase64 are required' }, 400)
-    }
-    const valid = await verifySolanaEd25519Signature({
-      pubkeyBase58: body.wallet,
-      message: body.message,
-      signatureBase64: body.signatureBase64,
-    })
-    if (!valid) {
-      return jsonResponse({ error: 'Invalid Solana Ed25519 signature' }, 401)
-    }
-    const secret = env.SESSION_SECRET || 'dev-local-only-secret'
-    const token = await issueSessionToken(body.wallet, secret)
-    return jsonResponse({ token, wallet: body.wallet }, 200, { 'Cache-Control': 'no-store' })
-  }
-
-  // Authenticated Watchdog Alerts CRUD (/v1/alerts)
-  if (path === '/v1/alerts' || path.startsWith('/v1/alerts/')) {
-    const authHeader = request.headers.get('Authorization') || ''
-    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
-    const secret = env.SESSION_SECRET || 'dev-local-only-secret'
-    const claims = bearer ? await verifySessionToken(bearer, secret) : null
-    if (!claims) {
-      return jsonResponse({ error: 'Valid SIWS Bearer token required' }, 401)
-    }
-
-    if (request.method === 'GET' && path === '/v1/alerts') {
-      const rules = await listAlerts(env, claims.sub)
-      return jsonResponse({ wallet: claims.sub, alerts: rules }, 200, {
-        'Cache-Control': 'no-store',
-      })
-    }
-
-    if (request.method === 'POST' && path === '/v1/alerts') {
-      const body = (await request.json().catch(() => null)) as Partial<WatchdogAlertRule> | null
-      if (!body?.mint || !isValidSolanaAddress(body.mint) || !body.type || typeof body.threshold !== 'number') {
-        return jsonResponse({ error: 'Valid mint, alert type, and numeric threshold required' }, 400)
-      }
-      const existing = await listAlerts(env, claims.sub)
-      const rule: WatchdogAlertRule = {
-        id: crypto.randomUUID(),
-        wallet: claims.sub,
-        mint: body.mint,
-        symbol: (body.symbol || body.mint.slice(0, 6)).slice(0, 16),
-        type: body.type,
-        threshold: body.threshold,
-        baselineLiquidityUsd: body.baselineLiquidityUsd ?? null,
-        expoPushToken: body.expoPushToken ?? null,
-        enabled: body.enabled ?? true,
-        createdAt: new Date().toISOString(),
-        lastTriggeredAt: null,
-      }
-      await saveAlerts(env, claims.sub, [rule, ...existing].slice(0, 15))
-      return jsonResponse({ alert: rule }, 201, { 'Cache-Control': 'no-store' })
-    }
-
-    const delMatch = path.match(/^\/v1\/alerts\/([^/]+)$/)
-    if (request.method === 'DELETE' && delMatch) {
-      const id = delMatch[1]
-      const existing = await listAlerts(env, claims.sub)
-      const next = existing.filter((a) => a.id !== id)
-      await saveAlerts(env, claims.sub, next)
-      return jsonResponse({ deleted: id, remaining: next.length }, 200, {
-        'Cache-Control': 'no-store',
-      })
-    }
-
-    if (request.method === 'POST' && path === '/v1/alerts/evaluate-preview') {
-      const body = (await request.json().catch(() => null)) as {
-        rule?: WatchdogAlertRule
-        metrics?: { priceUsd: number | null; liquidityUsd: number | null; top10HolderPct: number | null; buyRatio: number | null }
-      } | null
-      if (!body?.rule || !body.metrics) {
-        return jsonResponse({ error: 'rule and metrics required' }, 400)
-      }
-      const result = evaluateAlertRule(body.rule, body.metrics)
-      return jsonResponse({ evaluation: result }, 200, { 'Cache-Control': 'no-store' })
+    // ── Wallet session ──
+    if (path === '/v1/auth/nonce') return json(await issueNonce(ctx.env, url.origin), 200, { 'Cache-Control': 'no-store' })
+    if (path === '/v1/alerts') return json(await listAlerts(ctx, await requireSession(request, ctx.env)), 200, { 'Cache-Control': 'no-store' })
+    if (path === '/v1/alerts/events') {
+      return json(await eventsSince(ctx, await requireSession(request, ctx.env), url.searchParams.get('since')), 200, { 'Cache-Control': 'no-store' })
     }
   }
 
-  return jsonResponse({ error: 'Not found' }, 404)
+  if (method === 'POST') {
+    const noStore = { 'Cache-Control': 'no-store' }
+    if (path === '/v1/auth/siws') return json(await verifySignIn(ctx.env, await readJsonBody(request), url.origin), 200, noStore)
+    if (path === '/v1/alerts') return json(await createAlert(ctx, await requireSession(request, ctx.env), await readJsonBody(request)), 201, noStore)
+    if (path === '/v1/alerts/check') return json(await checkAlerts(ctx, await requireSession(request, ctx.env)), 200, noStore)
+    if (path === '/v1/alerts/test') {
+      const wallet = await requireSession(request, ctx.env)
+      const body = await readJsonBody(request).catch(() => ({}))
+      return json(await sendTestAlert(ctx, wallet, body), 200, noStore)
+    }
+    if (path === '/v1/swap/build') return json(await buildSwapTransaction(ctx, await readJsonBody(request)), 200, noStore)
+    if (path === '/v1/stamp/prepare') return json(await prepareStamp(ctx, await readJsonBody(request)), 200, noStore)
+    if (path === '/v1/stamp/submit') return json(await submitStamp(ctx, await readJsonBody(request)), 200, noStore)
+  }
+
+  if (seg[1] === 'alerts' && seg.length === 3 && (method === 'PATCH' || method === 'DELETE')) {
+    const wallet = await requireSession(request, ctx.env)
+    const result = method === 'DELETE' ? await deleteAlert(ctx, wallet, seg[2]) : await updateAlert(ctx, wallet, seg[2], await readJsonBody(request))
+    return json(result, 200, { 'Cache-Control': 'no-store' })
+  }
+
+  return errorJson(404, 'Not found', 'not_found')
+}
+
+export async function handleRequest(request: Request, env: Env, fetchFn?: FetchLike, execution?: ExecutionContextLike): Promise<Response> {
+  if (request.method === 'OPTIONS') return preflight()
+  const ctx = createCtx(env, fetchFn, execution ? (work) => execution.waitUntil(work) : undefined)
+  try {
+    return await route(request, ctx)
+  } catch (error) {
+    if (error instanceof HttpError) {
+      return errorJson(error.status, error.message, error.code, error.status === 503 ? { 'Retry-After': '30' } : {})
+    }
+    // Never leak internals (or upstream bodies) to clients.
+    console.error('mintlens-api unhandled error:', error instanceof Error ? error.message : 'unknown')
+    return errorJson(500, 'Something went wrong on our side', 'internal_error')
+  }
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    return handleRequest(request, env)
+  fetch(request: Request, env: Env, execution: ExecutionContextLike): Promise<Response> {
+    return handleRequest(request, env, undefined, execution)
+  },
+  async scheduled(_event: unknown, env: Env, execution: ExecutionContextLike): Promise<void> {
+    execution.waitUntil(runScheduledChecks(createCtx(env)))
   },
 }

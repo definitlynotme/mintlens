@@ -3,20 +3,35 @@ main = "src/worker.ts"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
 
+# Non-secret configuration. Everything sensitive is a Worker secret (see below).
 [vars]
-COINGECKO_BASE_URL = "https://pro-api.coingecko.com/api/v3"
-SOLANA_MAINNET_RPC = "https://api.mainnet-beta.solana.com"
-JUPITER_QUOTE_URL = "https://lite-api.jup.ag/swap/v1/quote"
+# `analyst` (CoinGecko Analyst plan or above) or `demo` (free Demo key).
+# If the key type does not match, the Worker detects it from CoinGecko's error code and switches.
+COINGECKO_API_TIER = "analyst"
+# Never fall back to keyless public data in production.
+ALLOW_PUBLIC_FALLBACK = "false"
+# Digital Asset Links (served at /.well-known/assetlinks.json): lets a wallet verify that the
+# released APK belongs to this origin, so the Mobile Wallet Adapter prompt shows MintLens as verified.
+# The value is the SHA-256 fingerprint of the release signing certificate. It is public, not a secret:
+#   apksigner verify --print-certs mintlens-v1.0.0.apk
+ANDROID_PACKAGE = "com.mintlens.app"
+ANDROID_CERT_SHA256 = "C6:BF:16:A2:24:4A:CC:13:A9:AC:A7:B2:0D:23:42:12:0F:4D:33:16:B3:0C:62:AD:D2:46:32:16:5D:2B:92:E6"
 
-# Configure secrets via CLI (NEVER put real keys in wrangler.toml):
-#   npx wrangler secret put COINGECKO_API_KEY
-#   npx wrangler secret put SESSION_SECRET
+# Secrets — set with the CLI, never in this file:
+#   npx wrangler secret put COINGECKO_API_KEY          (required)
+#   npx wrangler secret put SESSION_SECRET             (required; any long random string)
+#   npx wrangler secret put STAMP_RELAYER_SECRET_KEY   (optional; devnet fee relayer, see `npm run keygen:relayer`)
+#   npx wrangler secret put SOLANA_MAINNET_RPC         (optional; private RPC URL, comma-separated list allowed)
+#   npx wrangler secret put SOLANA_DEVNET_RPC          (optional; private devnet RPC URL for gasless stamps: public nodes often rate limit Workers)
+#   npx wrangler secret put JUPITER_API_KEY            (optional; then also set JUPITER_API_BASE = "https://api.jup.ag")
 
-# Optional KV namespace for persistent watchdog alerts (create via `npx wrangler kv namespace create ALERTS_KV`):
-# [[kv_namespaces]]
-# binding = "ALERTS_KV"
-# id = "replace_with_kv_namespace_id"
+# Persistent storage for rug-watch alerts. Create your own namespace with
+#   npx wrangler kv namespace create ALERTS_KV
+# and put its id here. Without this block alerts live in memory only.
+[[kv_namespaces]]
+binding = "ALERTS_KV"
+id = "5dd492520c9c4e7d93cc5c3164a0a237"
 
-# Optional Cron trigger to evaluate push watchdogs every 5 minutes:
-# [triggers]
-# crons = ["*/5 * * * *"]
+# Evaluates every wallet's alerts so events are waiting when the phone checks in.
+[triggers]
+crons = ["*/5 * * * *"]
