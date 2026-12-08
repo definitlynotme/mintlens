@@ -1,0 +1,660 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MintLens · Know before you ape</title>
+    <meta
+      name="description"
+      content="A pocket rug-check for Solana tokens, built for Seeker on CoinGecko on-chain data. Watch the demo, install the APK, read the source."
+    />
+    <meta name="theme-color" content="#05080f" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="MintLens · Know before you ape" />
+    <meta
+      property="og:description"
+      content="A pocket rug-check for Solana tokens, built for Seeker on CoinGecko on-chain data."
+    />
+    <meta property="og:image" content="https://definitlynotme.github.io/mintlens/og.jpg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="favicon.png" />
+    <style>
+      @font-face {
+        font-family: "Space Grotesk";
+        src: url("fonts/SpaceGrotesk-Regular.ttf") format("truetype");
+        font-weight: 400;
+        font-display: swap;
+      }
+      @font-face {
+        font-family: "Space Grotesk";
+        src: url("fonts/SpaceGrotesk-Medium.ttf") format("truetype");
+        font-weight: 500;
+        font-display: swap;
+      }
+      @font-face {
+        font-family: "Space Grotesk";
+        src: url("fonts/SpaceGrotesk-Bold.ttf") format("truetype");
+        font-weight: 700;
+        font-display: swap;
+      }
+
+      :root {
+        --bg: #05080f;
+        --card: #0d1524;
+        --border: #1e2c46;
+        --text: #f2f6fc;
+        --muted: #a9b6cc;
+        --faint: #7c8aa6;
+        --mint: #3df5b6;
+        --cyan: #2bd9f5;
+        --danger: #ff5470;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html {
+        color-scheme: dark;
+        scroll-behavior: smooth;
+      }
+
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        font-family:
+          "Space Grotesk",
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          Roboto,
+          sans-serif;
+        font-size: 17px;
+        line-height: 1.55;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      body::before {
+        content: "";
+        position: fixed;
+        inset: 0;
+        z-index: -1;
+        background:
+          radial-gradient(900px 620px at 0% 0%, rgba(61, 245, 182, 0.15), transparent 62%),
+          radial-gradient(1000px 720px at 100% 100%, rgba(43, 217, 245, 0.1), transparent 62%), var(--bg);
+      }
+
+      a {
+        color: var(--mint);
+        text-underline-offset: 3px;
+      }
+
+      a:focus-visible,
+      video:focus-visible {
+        outline: 2px solid var(--cyan);
+        outline-offset: 3px;
+        border-radius: 6px;
+      }
+
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.88em;
+        padding: 2px 7px;
+        border-radius: 7px;
+        background: rgba(43, 217, 245, 0.08);
+        border: 1px solid var(--border);
+        color: var(--text);
+        white-space: nowrap;
+      }
+
+      .wrap {
+        width: min(1080px, 100% - 40px);
+        margin-inline: auto;
+      }
+
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 22px 0;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        font-weight: 700;
+        font-size: 20px;
+        color: var(--text);
+        text-decoration: none;
+      }
+
+      .brand img {
+        width: 38px;
+        height: 38px;
+        border-radius: 11px;
+      }
+
+      nav {
+        display: flex;
+        gap: 22px;
+        font-weight: 500;
+        font-size: 15px;
+      }
+
+      nav a {
+        color: var(--muted);
+        text-decoration: none;
+      }
+
+      nav a:hover {
+        color: var(--text);
+      }
+
+      .hero {
+        padding: 56px 0 44px;
+      }
+
+      .eyebrow {
+        margin: 0 0 18px;
+        color: var(--mint);
+        font-weight: 700;
+        font-size: 13px;
+        letter-spacing: 0.16em;
+        text-transform: uppercase;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: clamp(2.7rem, 7vw, 5rem);
+        line-height: 1.02;
+        letter-spacing: -0.03em;
+        font-weight: 700;
+      }
+
+      h1 span {
+        color: var(--mint);
+      }
+
+      .lead {
+        max-width: 43ch;
+        margin: 22px 0 30px;
+        color: var(--muted);
+        font-size: clamp(1.1rem, 2.2vw, 1.35rem);
+        line-height: 1.45;
+      }
+
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        padding: 14px 22px;
+        border-radius: 14px;
+        font-weight: 700;
+        font-size: 16px;
+        text-decoration: none;
+        border: 1px solid transparent;
+      }
+
+      .btn svg {
+        width: 18px;
+        height: 18px;
+        flex: none;
+      }
+
+      .btn.primary {
+        background: linear-gradient(90deg, var(--mint), var(--cyan));
+        color: #04121a;
+      }
+
+      .btn.primary:hover {
+        filter: brightness(1.06);
+      }
+
+      .btn.ghost {
+        background: rgba(13, 21, 36, 0.7);
+        border-color: var(--border);
+        color: var(--text);
+      }
+
+      .btn.ghost:hover {
+        border-color: #2f4368;
+      }
+
+      .facts {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 26px 0 0;
+        padding: 0;
+        list-style: none;
+        color: var(--muted);
+        font-size: 13px;
+        font-weight: 500;
+      }
+
+      .facts li {
+        padding: 5px 11px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: rgba(13, 21, 36, 0.6);
+      }
+
+      section {
+        padding: 44px 0;
+      }
+
+      h2 {
+        margin: 0 0 8px;
+        font-size: clamp(1.5rem, 3.2vw, 2rem);
+        letter-spacing: -0.02em;
+        line-height: 1.15;
+      }
+
+      .sub {
+        margin: 0 0 24px;
+        max-width: 62ch;
+        color: var(--muted);
+      }
+
+      .film {
+        margin: 0;
+      }
+
+      .film video {
+        display: block;
+        width: 100%;
+        height: auto;
+        aspect-ratio: 16 / 9;
+        border-radius: 20px;
+        border: 1px solid var(--border);
+        background: #000;
+        box-shadow:
+          0 30px 90px rgba(0, 0, 0, 0.55),
+          0 0 0 1px rgba(61, 245, 182, 0.05);
+      }
+
+      figcaption {
+        margin-top: 12px;
+        color: var(--faint);
+        font-size: 14px;
+      }
+
+      .screens {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 20px;
+      }
+
+      .screens figure {
+        margin: 0;
+      }
+
+      .screens img {
+        display: block;
+        width: 100%;
+        height: auto;
+        border-radius: 22px;
+        border: 1px solid var(--border);
+        box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+      }
+
+      .screens figcaption {
+        color: var(--muted);
+        line-height: 1.4;
+      }
+
+      .screens strong {
+        display: block;
+        color: var(--text);
+        font-size: 16px;
+      }
+
+      .steps {
+        counter-reset: step;
+        display: grid;
+        gap: 10px;
+        margin: 0;
+        padding: 0;
+        list-style: none;
+      }
+
+      .steps li {
+        counter-increment: step;
+        display: grid;
+        grid-template-columns: 34px 1fr;
+        gap: 14px;
+        align-items: start;
+        padding: 14px 16px;
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        background: rgba(13, 21, 36, 0.75);
+        color: var(--muted);
+      }
+
+      .steps li::before {
+        content: counter(step);
+        display: grid;
+        place-items: center;
+        width: 30px;
+        height: 30px;
+        border-radius: 50%;
+        background: rgba(61, 245, 182, 0.12);
+        border: 1px solid rgba(61, 245, 182, 0.4);
+        color: var(--mint);
+        font-weight: 700;
+        font-size: 14px;
+      }
+
+      .steps strong {
+        color: var(--text);
+        font-weight: 700;
+      }
+
+      .pair {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 20px;
+      }
+
+      .card {
+        padding: 24px;
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        background: rgba(13, 21, 36, 0.8);
+      }
+
+      .card h3 {
+        margin: 0 0 4px;
+        font-size: 13px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--mint);
+      }
+
+      .card p.big {
+        margin: 0 0 14px;
+        font-size: 21px;
+        font-weight: 700;
+        line-height: 1.25;
+        color: var(--text);
+      }
+
+      .card ul {
+        margin: 0;
+        padding-left: 20px;
+        color: var(--muted);
+      }
+
+      .card li {
+        margin: 7px 0;
+      }
+
+      .card li::marker {
+        color: var(--cyan);
+      }
+
+      footer {
+        margin-top: 28px;
+        padding: 28px 0 48px;
+        border-top: 1px solid var(--border);
+        color: var(--faint);
+        font-size: 14px;
+      }
+
+      footer p {
+        margin: 0 0 8px;
+        max-width: 80ch;
+      }
+
+      footer a {
+        color: var(--muted);
+      }
+
+      @media (max-width: 860px) {
+        .screens {
+          grid-template-columns: repeat(2, 1fr);
+        }
+
+        .pair {
+          grid-template-columns: 1fr;
+        }
+
+        .hero {
+          padding-top: 32px;
+        }
+      }
+
+      @media (max-width: 520px) {
+        nav a.optional {
+          display: none;
+        }
+
+        code.cmd {
+          white-space: normal;
+          -webkit-box-decoration-break: clone;
+          box-decoration-break: clone;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <a class="brand" href="#top" aria-label="MintLens">
+          <img src="icon.png" width="38" height="38" alt="" />
+          MintLens
+        </a>
+        <nav aria-label="Links">
+          <a href="#demo">Demo</a>
+          <a class="optional" href="#try">Try it</a>
+          <a href="https://github.com/definitlynotme/mintlens">GitHub</a>
+        </nav>
+      </header>
+
+      <main id="top">
+        <div class="hero">
+          <p class="eyebrow">Seeker · Solana Mobile · CoinGecko API</p>
+          <h1>Know before<br />you <span>ape</span>.</h1>
+          <p class="lead">
+            Paste, scan or share any Solana token on your Seeker and get a rug-risk verdict in seconds, built on
+            CoinGecko on-chain data and signed with your own wallet.
+          </p>
+          <div class="actions">
+            <a
+              class="btn primary"
+              href="https://github.com/definitlynotme/mintlens/releases/download/v1.0.0/mintlens-v1.0.0.apk"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
+                <path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              Download the APK
+            </a>
+            <a class="btn ghost" href="https://github.com/definitlynotme/mintlens">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                <path d="m8.5 7-5 5 5 5m7-10 5 5-5 5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              Read the source
+            </a>
+          </div>
+          <ul class="facts" aria-label="About this build">
+            <li>v1.0.0 · 50 MB</li>
+            <li>Android 7.0+</li>
+            <li>arm64-v8a and x86_64</li>
+            <li>Release-signed</li>
+            <li>No API key inside</li>
+          </ul>
+        </div>
+
+        <section id="demo" aria-labelledby="demo-title">
+          <h2 id="demo-title">The demo, in 2:46</h2>
+          <p class="sub">
+            Share a link and read the verdict, audit a wallet, see a drained pool for what it is, connect and sign in
+            through Mobile Wallet Adapter, arm a watchdog, stamp the verdict on-chain, and check a swap before signing
+            it.
+          </p>
+          <figure class="film">
+            <video controls playsinline preload="metadata" poster="poster.jpg" width="1920" height="1080">
+              <source src="MintLens-demo.mp4" type="video/mp4" />
+              <a href="MintLens-demo.mp4">Download the film (MP4, 12 MB)</a>
+            </video>
+            <figcaption>
+              Recorded on an Android emulator with the Solana Fake Wallet, on devnet. Market data is live; idle waits
+              are trimmed, nothing is sped up. <a href="MintLens-demo.mp4" download>Download the MP4</a>.
+            </figcaption>
+          </figure>
+        </section>
+
+        <section aria-labelledby="screens-title">
+          <h2 id="screens-title">One question, answered on one screen</h2>
+          <p class="sub">Could I get out of this token if I got in? Every check names the data it came from.</p>
+          <div class="screens">
+            <figure>
+              <img
+                src="shots/01-xray.jpg"
+                width="540"
+                height="1212"
+                loading="lazy"
+                alt="X-Ray of SKR: score 87 of 100, low risk"
+              />
+              <figcaption><strong>X-Ray</strong>A 0–100 score, a verdict, and every reason behind it.</figcaption>
+            </figure>
+            <figure>
+              <img
+                src="shots/02-high-risk.jpg"
+                width="540"
+                height="1212"
+                loading="lazy"
+                alt="X-Ray of a drained token: score 0, high risk, last trade with no liquidity"
+              />
+              <figcaption><strong>A drained pool</strong>The last trade is not a price you can sell at.</figcaption>
+            </figure>
+            <figure>
+              <img
+                src="shots/03-radar.jpg"
+                width="540"
+                height="1212"
+                loading="lazy"
+                alt="Radar: trending Solana pools with a risk flag on each row"
+              />
+              <figcaption><strong>Radar</strong>Trending and just-launched pools, each with a risk flag.</figcaption>
+            </figure>
+            <figure>
+              <img
+                src="shots/04-wallet-audit.jpg"
+                width="540"
+                height="1212"
+                loading="lazy"
+                alt="Wallet audit: holdings with the tokens that could not be sold flagged"
+              />
+              <figcaption><strong>Wallet audit</strong>Which of these tokens could actually be sold.</figcaption>
+            </figure>
+          </div>
+        </section>
+
+        <section id="try" aria-labelledby="try-title">
+          <h2 id="try-title">Try it in five minutes</h2>
+          <p class="sub">
+            Any Android 7+ phone, a Seeker, or an emulator with the official
+            <a href="https://github.com/solana-mobile/mobile-wallet-adapter/releases">Solana Fake Wallet</a>. The app
+            starts on devnet, so nothing here costs real funds.
+          </p>
+          <ol class="steps">
+            <li>
+              <span><strong>Install.</strong> <code class="cmd">adb install mintlens-v1.0.0.apk</code></span>
+            </li>
+            <li>
+              <span
+                ><strong>Read a verdict.</strong> Open MintLens and tap SKR · Seeker: a full X-Ray, no wallet
+                needed.</span
+              >
+            </li>
+            <li>
+              <span><strong>Connect.</strong> Me → Connect with Mobile Wallet Adapter → approve in your wallet.</span>
+            </li>
+            <li>
+              <span
+                ><strong>Sign a message.</strong> Sign in with Solana: one signed message, verified by the API.</span
+              >
+            </li>
+            <li>
+              <span
+                ><strong>Sign a transaction.</strong> Any token → Stamp → Sign with wallet. The verdict goes on-chain as
+                a Memo; the fee is sponsored on devnet, so an empty wallet works.</span
+              >
+            </li>
+            <li>
+              <span
+                ><strong>Watch it.</strong> Any token → Watch → pick a rule. Watchdogs → Send test alert shows the
+                notification path.</span
+              >
+            </li>
+            <li>
+              <span
+                ><strong>Share to it.</strong> In any other app, select text with a token address or a DEX link → Share
+                → MintLens.</span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <section aria-labelledby="built-title">
+          <h2 id="built-title">What it is built on</h2>
+          <p class="sub">
+            The details, the architecture and the setup steps are in the
+            <a href="https://github.com/definitlynotme/mintlens#readme">README</a>.
+          </p>
+          <div class="pair">
+            <div class="card">
+              <h3>CoinGecko API</h3>
+              <p class="big">The only market-data source, and the input to the risk engine.</p>
+              <ul>
+                <li>
+                  Nineteen endpoints: token info, pools, holders, top traders, liquidity events, trades, OHLCV, wallet
+                  balances and PnL, tokenized stocks.
+                </li>
+                <li>A deterministic engine turns them into a score and a Low risk, Caution or High risk verdict.</li>
+                <li>
+                  The key is a Cloudflare Worker secret. The app talks to one server, and every release build scans the
+                  APK to prove no key is inside.
+                </li>
+              </ul>
+            </div>
+            <div class="card">
+              <h3>Solana Mobile</h3>
+              <p class="big">A native Android app from the official Solana Mobile template.</p>
+              <ul>
+                <li>Mobile Wallet Adapter for connect, Sign In With Solana, and sign-and-send.</li>
+                <li>Verdict stamps as Memo transactions, and Jupiter swaps that pass the risk check first.</li>
+                <li>
+                  Seeker Genesis Token check, <code>.skr</code> names, and a higher watchdog limit for SKR holders.
+                </li>
+              </ul>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer>
+        <p>
+          Data provided by <a href="https://www.coingecko.com/en/api">CoinGecko</a>. On-chain data provided by
+          <a href="https://www.geckoterminal.com">GeckoTerminal</a>.
+        </p>
+        <p>MintLens screens for risk. It cannot promise a token is safe, and nothing here is financial advice.</p>
+        <p>
+          <a href="https://github.com/definitlynotme/mintlens">Source</a> ·
+          <a href="https://github.com/definitlynotme/mintlens/releases/latest">Releases</a> · Typeface: Space Grotesk,
+          under the <a href="fonts/OFL.txt">SIL Open Font License</a>.
+        </p>
+      </footer>
+    </div>
+  </body>
+</html>
