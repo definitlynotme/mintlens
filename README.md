@@ -4,12 +4,14 @@
 
 Built for the Superteam Earn track **"Seeker Mobile Apps with CoinGecko Data"**.
 
+[![CI](https://github.com/definitlynotme/mintlens/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/definitlynotme/mintlens/actions/workflows/ci.yml)
+
 |                 X-Ray verdict                  |             A pool drained hours earlier              |                  Radar                  |                     Wallet audit                      |
 | :--------------------------------------------: | :---------------------------------------------------: | :-------------------------------------: | :---------------------------------------------------: |
 | ![X-Ray verdict](docs/screenshots/01-xray.png) | ![High-risk token](docs/screenshots/02-high-risk.png) | ![Radar](docs/screenshots/03-radar.png) | ![Wallet audit](docs/screenshots/04-wallet-audit.png) |
 
 - **Install:** [`mintlens-v1.0.0.apk`](https://github.com/definitlynotme/mintlens/releases/download/v1.0.0/mintlens-v1.0.0.apk), the signed release APK from the [Releases page](https://github.com/definitlynotme/mintlens/releases/latest) (arm64-v8a for Seeker and phones, x86_64 for emulators)
-- **Demo video (2:46):** [`MintLens-demo.mp4`](https://github.com/definitlynotme/mintlens/releases/download/v1.0.0/MintLens-demo.mp4), attached to the same release
+- **Demo video (2:46):** watch it at <https://definitlynotme.github.io/mintlens/#demo>, or download [`MintLens-demo.mp4`](https://github.com/definitlynotme/mintlens/releases/download/v1.0.0/MintLens-demo.mp4) from the same release
 - **Live API:** <https://mintlens-api.mark-wexler.workers.dev> — the release APK is built against it; [`/v1/health`](https://mintlens-api.mark-wexler.workers.dev/v1/health) shows what is switched on
 - **Code:** the app in [`mintlens/`](mintlens/); the backend, a Cloudflare Worker, in [`mintlens-api/`](mintlens-api/)
 
@@ -207,6 +209,7 @@ It reads the keystore location and passwords from the environment or from a priv
 | Types           | `tsc --noEmit` in both packages; the API contract is a single file shared by both (`npm run sync:contract`).                                                                                                             |
 | Lint and format | `npm run lint:check` and `npm run format:check` in `mintlens`, with the React Compiler rules on.                                                                                                                         |
 | Secrets         | `npm run scan:secrets`, and automatically at the end of every release build.                                                                                                                                             |
+| CI              | All of the above on every push, from a clean checkout on Linux: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).                                                                                                  |
 
 ## Repository layout
 
@@ -215,12 +218,13 @@ mintlens/            Expo app (scaffolded from solana-mobile expo-kit-wallet)
   src/app/           screens: Lens, Radar, Watchdogs, Me, token X-Ray, swap, scan, share, wallet audit
   src/features/      X-Ray sections and actions, wallet session, cluster
   src/lib/           API client, contract, storage, notifications, haptics, text extraction
-  plugins/           config plugins: share intent, release signing, network security
+  plugins/           config plugins: share intent, release signing, network security, private build paths
   scripts/           release build, secret scan, contract sync
 mintlens-api/        Cloudflare Worker
   src/               risk engine, X-Ray, radar, wallet audit, alerts, auth, stamp, swap, Solana primitives
   test/              node:test suites and response fixtures
 docs/                screenshots
+.github/workflows/   CI
 ```
 
 ## Known limits
