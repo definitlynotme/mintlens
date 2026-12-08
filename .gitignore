@@ -1,4 +1,4 @@
-# Workspace-level ignore for Track 2 (seeker-mobile)
+# Secrets, signing material and build outputs never enter the repository
 .env
 .env.*
 !.env.example
@@ -8,3 +8,11 @@
 *.aab
 node_modules/
 /tools/
+
+# Internal working notes: never part of the public repository
+/SPEC_AND_DESIGN.md
+/SETUP_LOG.md
+/SUBMISSION_DRAFT.md
+
+# Build outputs
+dist/
