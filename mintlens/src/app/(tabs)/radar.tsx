@@ -1,12 +1,13 @@
 import Ionicons from '@expo/vector-icons/Ionicons'
 import { LinearGradient } from 'expo-linear-gradient'
 import { useRouter } from 'expo-router'
-import { useState } from 'react'
+import { useRef, useState, type ComponentRef } from 'react'
 import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native'
 
 import { Attribution } from '@/components/attribution'
 import { PoolRow, RwaRow } from '@/components/rows'
 import { Screen, TabHeader } from '@/components/screen'
+import { isSourceGap, SourceNotice } from '@/components/source-notice'
 import { TokenAvatar } from '@/components/token-avatar'
 import { Card, Chip, Divider, Notice, Segmented, Skeleton, StateView, Tag, Txt, type IconName } from '@/components/ui'
 import type { PoolCard, RadarResponse, SkrSpotlight } from '@/lib/api/contract'
@@ -40,13 +41,13 @@ const FEEDS: readonly { icon: IconName; label: string; value: Feed; blurb: strin
     label: 'Vetted',
     icon: 'shield-checkmark',
     blurb:
-      'Trending pools that pass CoinGecko megafilter checks: good GT score, listed on CoinGecko, real socials, $50K+ liquidity.',
+      'Trending pools that pass CoinGecko megafilter checks: good GT score, listed on CoinGecko, real socials, $200K+ liquidity.',
   },
   {
     value: 'stocks',
     label: 'Stocks',
     icon: 'business',
-    blurb: 'Tokenized equities and ETFs tracked by CoinGecko, tradable on Solana.',
+    blurb: 'Tokenized equities and ETFs tracked by CoinGecko, tradable on Solana. Line: 7 days. Change: 24 hours.',
   },
 ]
 
@@ -74,7 +75,8 @@ function SkrCard({ onPress, skr }: { onPress: () => void; skr: SkrSpotlight }) {
         <View style={styles.inline}>
           <TokenAvatar size={42} symbol={skr.symbol} uri={skr.imageUrl} />
           <View style={{ flex: 1, minWidth: 0 }}>
-            <View style={styles.inline}>
+            {/* At a large font size the tag moves under the symbol instead of losing its label. */}
+            <View style={[styles.inline, { flexWrap: 'wrap', rowGap: 4 }]}>
               <Txt variant="h3">{skr.symbol}</Txt>
               <Tag color={colors.mint} icon="phone-portrait" label="Seeker token" />
             </View>
@@ -91,26 +93,29 @@ function SkrCard({ onPress, skr }: { onPress: () => void; skr: SkrSpotlight }) {
             </Txt>
           </View>
         </View>
+        {/* Four columns on a 360 dp screen leave each label about 65 dp: short labels on one line keep the values
+            in a row. */}
         <View style={styles.skrStats}>
-          <View style={styles.skrStat}>
-            <Txt variant="label">Market cap</Txt>
-            <Txt variant="number">{fmtUsd(skr.marketCapUsd)}</Txt>
-          </View>
-          <View style={styles.skrStat}>
-            <Txt variant="label">Liquidity</Txt>
-            <Txt variant="number">{fmtUsd(skr.liquidityUsd)}</Txt>
-          </View>
-          <View style={styles.skrStat}>
-            <Txt variant="label">24h volume</Txt>
-            <Txt variant="number">{fmtUsd(skr.volume24hUsd)}</Txt>
-          </View>
-          <View style={styles.skrStat}>
-            <Txt variant="label">Holders</Txt>
-            <Txt variant="number">{fmtCount(skr.holders)}</Txt>
-          </View>
+          <SkrStat label="Mkt cap" value={fmtUsd(skr.marketCapUsd)} />
+          <SkrStat label="Liquidity" value={fmtUsd(skr.liquidityUsd)} />
+          <SkrStat label="24h vol" value={fmtUsd(skr.volume24hUsd)} />
+          <SkrStat label="Holders" value={fmtCount(skr.holders)} />
         </View>
       </LinearGradient>
     </Pressable>
+  )
+}
+
+function SkrStat({ label, value }: { label: string; value: string }) {
+  return (
+    <View style={styles.skrStat}>
+      <Txt adjustsFontSizeToFit minimumFontScale={0.8} numberOfLines={1} variant="label">
+        {label}
+      </Txt>
+      <Txt adjustsFontSizeToFit numberOfLines={1} variant="number">
+        {value}
+      </Txt>
+    </View>
   )
 }
 
@@ -133,14 +138,28 @@ function LoadingRows() {
 
 export default function RadarScreen() {
   const router = useRouter()
-  const now = useTicker()
+  const focused = useScreenFocused()
+  const now = useTicker(30_000, focused)
   const [duration, setDuration] = useState<Duration>('1h')
   const [feed, setFeed] = useState<Feed>('trending')
   const [refreshing, setRefreshing] = useState(false)
-  const focused = useScreenFocused()
   const radar = useRadar(duration, focused)
   const data = radar.data
   const meta = FEEDS.find((item) => item.value === feed) ?? FEEDS[0]
+  // The feed tabs are wider than a phone: where each tab sits, and how wide the row and its window are.
+  const tabs = useRef<ComponentRef<typeof ScrollView>>(null)
+  const tabFrames = useRef(new Map<Feed, { width: number; x: number }>())
+  const tabRow = useRef({ content: 0, view: 0 })
+
+  function pickFeed(next: Feed) {
+    setFeed(next)
+    // Bring the picked tab fully into view: centred where the row allows, else flush with its start or end.
+    const frame = tabFrames.current.get(next)
+    const { content, view } = tabRow.current
+    if (!frame || view <= 0) return
+    const x = Math.min(Math.max(0, content - view), Math.max(0, frame.x + frame.width / 2 - view / 2))
+    tabs.current?.scrollTo({ animated: true, x })
+  }
 
   const openToken = (mint: string) => router.push({ pathname: '/token/[mint]', params: { mint } })
 
@@ -192,19 +211,33 @@ export default function RadarScreen() {
         ) : null}
 
         <ScrollView
-          contentContainerStyle={{ gap: 8, paddingRight: space.lg }}
+          contentContainerStyle={{ gap: 8, paddingHorizontal: space.lg }}
           horizontal
+          onContentSizeChange={(width) => {
+            tabRow.current.content = width
+          }}
+          onLayout={(event) => {
+            tabRow.current.view = event.nativeEvent.layout.width
+          }}
+          ref={tabs}
           showsHorizontalScrollIndicator={false}
-          style={{ marginHorizontal: -space.lg, paddingLeft: space.lg }}
+          style={{ marginHorizontal: -space.lg }}
         >
           {FEEDS.map((item) => (
-            <Chip
-              icon={item.icon}
+            <View
               key={item.value}
-              label={item.label}
-              onPress={() => setFeed(item.value)}
-              selected={feed === item.value}
-            />
+              onLayout={(event) => {
+                const { width, x } = event.nativeEvent.layout
+                tabFrames.current.set(item.value, { width, x })
+              }}
+            >
+              <Chip
+                icon={item.icon}
+                label={item.label}
+                onPress={() => pickFeed(item.value)}
+                selected={feed === item.value}
+              />
+            </View>
           ))}
         </ScrollView>
 
@@ -241,12 +274,30 @@ export default function RadarScreen() {
                   ))}
                 </View>
               )
-            ) : pools === null ? (
-              <Notice
-                icon="lock-closed"
-                message="The vetted feed uses CoinGecko's megafilter, which unlocks when the MintLens API runs on the Analyst plan."
-                tone={colors.violet}
+            ) : feed === 'vetted' && isSourceGap(data.vettedState) ? (
+              // The API says why the vetted feed is missing; never shown as an empty feed.
+              <SourceNotice
+                locked="The vetted feed uses CoinGecko's megafilter, which unlocks when the MintLens API runs on the Analyst plan."
+                none="CoinGecko returned no vetted pools for this window."
+                state={data.vettedState}
+                what="The vetted feed"
               />
+            ) : pools === null ? (
+              // Older API builds say nothing: locked on a plan without the megafilter; on the Analyst plan an
+              // empty slot means CoinGecko did not answer this time.
+              data.tier === 'analyst' ? (
+                <Notice
+                  icon="cloud-offline"
+                  message="CoinGecko did not answer for this feed this time. Pull down to refresh."
+                  tone={colors.caution}
+                />
+              ) : (
+                <Notice
+                  icon="lock-closed"
+                  message="The vetted feed uses CoinGecko's megafilter, which unlocks when the MintLens API runs on the Analyst plan."
+                  tone={colors.violet}
+                />
+              )
             ) : pools.length === 0 ? (
               <Txt variant="small">Nothing in this feed right now. Pull down to refresh.</Txt>
             ) : (

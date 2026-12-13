@@ -88,3 +88,17 @@ test('dollar amounts carry into the next unit and never use exponents', () => {
   assert.equal(fmtPrice(0), '$0')
   assert.equal(fmtPrice(null), '—')
 })
+
+test('HEAD is a GET without the body, and it counts as a read', async () => {
+  const fetchFn = mockFetch()
+  const head = (path) => handleRequest(new Request(`https://api.test${path}`, { method: 'HEAD' }), DEMO, fetchFn)
+  for (const path of ['/', '/privacy', '/terms', '/icon.png', '/.well-known/assetlinks.json', '/v1/health']) {
+    const res = await head(path)
+    assert.equal(res.status, 200, path)
+    assert.equal(await res.text(), '', path)
+  }
+  assert.match((await head('/privacy')).headers.get('Content-Type') ?? '', /^text\/html/)
+  assert.equal((await head('/nowhere')).status, 404)
+  // Writes are held to 40 a minute, reads to 180: fifty HEADs in a row all answer.
+  for (let i = 0; i < 50; i++) assert.equal((await head('/v1/health')).status, 200)
+})

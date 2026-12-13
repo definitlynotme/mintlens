@@ -338,20 +338,23 @@ test('watchdog: KV trouble degrades to clear answers instead of a 500', async ()
 test('stamp: sponsorship is counted when a stamp is sent, not when it is prepared, under a global daily cap', async () => {
   const relayer = await makeWallet()
   const wallet = await makeWallet()
+  // A second wallet: two stamps of one wallet prepared in the same second are the same transaction, and sending it
+  // again is a retry, not a second stamp.
+  const other = await makeWallet()
   const env = { ...DEMO, STAMP_RELAYER_SECRET_KEY: relayer.secretBase58, STAMP_GLOBAL_DAILY_CAP: '1' }
   const fetchFn = mockFetch()
-  const prepare = async (extra = {}) => (await call(env, fetchFn, 'POST', '/v1/stamp/prepare', { body: { wallet: wallet.address, mint: SKR, cluster: 'devnet', ...extra } })).json()
-  const signedCopy = async (stamp) => {
+  const prepare = async (extra = {}, signer = wallet) => (await call(env, fetchFn, 'POST', '/v1/stamp/prepare', { body: { wallet: signer.address, mint: SKR, cluster: 'devnet', ...extra } })).json()
+  const signedCopy = async (stamp, signer = wallet) => {
     const wire = base64ToBytes(stamp.transaction)
     const { message } = decodeWireTransaction(wire)
     const signed = new Uint8Array(wire)
-    signed.set(await wallet.sign(message), 1 + 64)
+    signed.set(await signer.sign(message), 1 + 64)
     return b64(signed)
   }
 
   const writes = memoryStoreWritesForTests()
   const first = await prepare()
-  const second = await prepare()
+  const second = await prepare({}, other)
   assert.equal(first.sponsored, true)
   assert.equal(second.sponsored, true)
   const selfPaid = await prepare({ selfPay: true })
@@ -363,7 +366,7 @@ test('stamp: sponsorship is counted when a stamp is sent, not when it is prepare
   assert.equal(memoryStoreWritesForTests(), writes + 1, 'one write per sponsored stamp sent')
 
   // The global cap of one is used up: a ticket prepared earlier cannot be cashed in, and new stamps are self-paid.
-  const late = await call(env, fetchFn, 'POST', '/v1/stamp/submit', { body: { transaction: await signedCopy(second), ticket: second.ticket } })
+  const late = await call(env, fetchFn, 'POST', '/v1/stamp/submit', { body: { transaction: await signedCopy(second, other), ticket: second.ticket } })
   assert.equal(late.status, 429)
   assert.equal((await late.json()).code, 'stamp_quota')
   const next = await prepare()

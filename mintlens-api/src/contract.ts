@@ -122,6 +122,12 @@ export interface MarketSummary {
    * Null when CoinGecko did not report it; never estimated from pool reserves.
    */
   liquidityUsd: number | null
+  /**
+   * Sum of the reserves of the token's listed pools (both sides of each pool). Present only when `liquidityUsd` is
+   * null, the pool list is complete and every pool reports a reserve: an upper bound on the token's liquidity, never
+   * a stand-in for it.
+   */
+  poolReserveUsd?: number | null
   poolCount: number
   oldestPoolAgeHours: number | null
   /**
@@ -470,11 +476,14 @@ export interface WalletAuditResponse {
   tier: DataTier
   source: 'coingecko' | 'solana-rpc'
   totalValueUsd: number
+  /** Every token held (NFTs too), `holdings` past its cap included. */
   holdingsCount: number
   flaggedValueUsd: number
   flaggedCount: number
+  /** Holdings without a price: CoinGecko has none, or (Solana RPC path) they fell past the 60 mints one audit prices. */
   unpricedCount: number
   skrBalance: number
+  /** Largest value first, at most 80. */
   holdings: WalletHolding[]
   pnl: {
     realizedUsd: number | null
@@ -582,6 +591,17 @@ export interface SwapGuard {
   warnings: string[]
   requiresOverride: boolean
   blocked: boolean
+  /**
+   * CoinGecko fair-price check: how much worse this route is than CoinGecko's on-chain USD prices for the two tokens,
+   * in percent (paying more on a buy, receiving less on a sell; negative = better than CoinGecko's price). The guard
+   * warns from 2% and needs an override from 5%. Null when the pair is majors-only (not checked) or CoinGecko had no
+   * fresh price for a side; missing from an API older than this field.
+   */
+  premiumVsCoinGeckoPct?: number | null
+  /** What the user pays, valued at CoinGecko's on-chain price. Null when not measured. */
+  fairInUsd?: number | null
+  /** What the user receives, valued at CoinGecko's on-chain price. Null when not measured. */
+  fairOutUsd?: number | null
 }
 
 export interface SwapQuoteResponse {
@@ -638,6 +658,8 @@ export interface HealthResponse {
     swap: boolean
     /** False when the server has no session secret: sign-in, alerts, stamps and swaps answer 503. */
     sessions?: boolean
+    /** The cluster sponsored stamps are paid on (Worker config STAMP_CLUSTER). */
+    stampCluster?: 'devnet' | 'mainnet'
   }
   attribution: Attribution
   time: string
@@ -651,4 +673,193 @@ export interface ApiError {
    * share): the token that pool trades, so the app can open its X-Ray instead.
    */
   pool?: { mint: string; symbol: string }
+}
+
+// ── X-Ray extras: exit check and lookalikes. Evidence shown beside the verdict, never scored. ──
+
+/**
+ * Can the main pool's liquidity be pulled in one transaction?
+ * - `pullable`: a wallet holds most of the pool's LP tokens (read on chain), so it can withdraw that share at once.
+ * - `withdrawn`: the pool's LP token supply is zero (read on chain): its liquidity has already been taken out.
+ * - `unlocked`: CoinGecko reports under half of the pool's liquidity locked or burned; whoever holds the rest can withdraw it.
+ * - `partial`: CoinGecko reports between half and 95% locked or burned.
+ * - `locked`: pump.fun's graduation authority created the pool (no wallet holds withdraw rights), or 95%+ is locked or burned.
+ * - `curve`: the main pool is a launchpad bonding curve, which has no LP tokens until it graduates.
+ * - `unclear`: evidence was read but does not settle it (a wallet created the pool but no longer holds most of the LP, and no lock figure).
+ * - `not_checked`: nothing could be read. The app says "not checked"; it never guesses.
+ */
+export type LpExitStatus = 'pullable' | 'withdrawn' | 'unlocked' | 'partial' | 'locked' | 'curve' | 'unclear' | 'not_checked'
+
+/** One fact behind the exit check, with where it was read. */
+export interface LpEvidence {
+  source: 'solana-rpc' | 'coingecko'
+  text: string
+}
+
+export interface LpExitCheck {
+  status: LpExitStatus
+  /** One line for the X-Ray row, naming its source. */
+  summary: string
+  /** The pool checked: the X-Ray's main pool. */
+  pool: { address: string; dex: string; liquidityUsd: number | null } | null
+  /** PumpSwap pools only: the pool account's creator, read on chain. */
+  creator: { address: string; kind: 'pumpfun_graduation' | 'wallet' | 'program' } | null
+  /** PumpSwap pools created by a wallet: that wallet's share of the pool's LP counter now, read on chain. */
+  creatorLpPct: number | null
+  /** CoinGecko's `locked_liquidity_percentage` for the pool (locked or burned LP), when it reports one. */
+  lockedPct: number | null
+  evidence: LpEvidence[]
+}
+
+export interface LookalikeToken {
+  mint: string
+  symbol: string
+  name: string
+  /** The token's own liquidity figure at CoinGecko (all pools); null when CoinGecko reports none. */
+  liquidityUsd: number | null
+  /** Age of its oldest pool among the search results: a lower bound on the token's age. */
+  ageHours: number | null
+  /** GeckoTerminal score, read for the top of the ranking only; null when not read. */
+  gtScore: number | null
+  /** Listed on CoinGecko (has a coin page). */
+  listed: boolean
+}
+
+/**
+ * - `original`: this token is listed on CoinGecko and ranks first among the tokens using its ticker.
+ * - `lookalikes`: this token is not listed on CoinGecko, and a listed token holds the same ticker (caution).
+ * - `shared`: other tokens use the ticker and one of them ranks first, but nothing suggests imitation (neutral).
+ * - `largest`: unlisted, like every other token with the ticker, and the deepest of them (neutral).
+ * - `unique`: the pool search found no other Solana token with this exact ticker (it covers 20 pools only).
+ * - `not_checked`: the search failed or the token has no usable ticker.
+ * Clients show unknown statuses as a neutral row.
+ */
+export type LookalikeStatus = 'original' | 'lookalikes' | 'shared' | 'largest' | 'unique' | 'not_checked'
+
+export interface LookalikeCheck {
+  status: LookalikeStatus
+  /** The ticker searched for, as the token reports it. */
+  symbol: string
+  summary: string
+  /** Other Solana mints with the same ticker among the search results. */
+  count: number
+  /** This token's place in the ranking (1 = first). Null when not checked. */
+  rank: number | null
+  /** The first-ranked other mint: the one to compare with. */
+  leader: LookalikeToken | null
+  /** The ranking, this token included, at most 6 entries. */
+  ranked: LookalikeToken[]
+  /** How the ranking was made, in one sentence. */
+  method: string
+}
+
+/** `GET /v1/xray/:mint/extra`: checks shown beside the X-Ray. Neither changes the score or the verdict. */
+export interface XRayExtraResponse {
+  mint: string
+  fetchedAt: string
+  scored: false
+  exit: LpExitCheck
+  lookalikes: LookalikeCheck
+  attribution: Attribution
+}
+
+// ── Track record card (`GET /v1/track-record/card`) ──
+
+/**
+ * confirmed: on devnet. sending: signed and broadcast, not yet seen confirmed (no explorer link until it is). sent:
+ * sent by an earlier server version, not yet seen confirmed. pending: not sent yet. missed: none landed before the
+ * hour's first outcome read. none: stored before commitments existed.
+ */
+export type TrackCommitStatus = 'confirmed' | 'sending' | 'sent' | 'pending' | 'missed' | 'none'
+
+/** k of n as a percentage, with its 95% Wilson interval. */
+export interface TrackProportion {
+  k: number
+  n: number
+  pct: number | null
+  ci95: [number, number] | null
+}
+
+export interface TrackHeadlineHorizon {
+  /** Collapse rates of the tokens rated High risk, of those rated Caution or Low risk, and of all of them. */
+  highRisk: TrackProportion
+  others: TrackProportion
+  all: TrackProportion
+  /** High risk's collapse rate over all of them. */
+  lift: number | null
+}
+
+export interface TrackCardRule {
+  flagged: number
+  precisionPct: number | null
+  precisionCi95: [number, number] | null
+  recallPct: number | null
+  lift: number | null
+  liftCi95: [number, number] | null
+  /** The counts behind the percentages: collapsed of flagged, and flagged of collapsed. */
+  precision?: TrackProportion
+  recall?: TrackProportion
+}
+
+/** The track record in a few kilobytes, for the app's card: counts, the verdicts' collapse rates, the baselines, the commitments. */
+export interface TrackCard {
+  v: 1
+  generatedAt: string
+  collectionStartedAt: string | null
+  method: { version: string; frozenAt: string; sha256: string | null; status: TrackCommitStatus; explorerUrl: string | null; outcomesAtFreeze: number | null; canonical: string }
+  counts: {
+    sampled: number
+    withVerdict: number
+    measured: { h24: number; h72: number }
+    pending: { h24: number; h72: number }
+    unknown: { h24: number; h72: number }
+  }
+  /** One sentence, null until each compared group has enough measured tokens. */
+  headline: string | null
+  /** Tokens with $5K or more of liquidity at the verdict, then all tokens: High risk against Caution or Low risk. */
+  headlineRows: { key: 'floor' | 'all'; label: string; n: number; h24: TrackHeadlineHorizon; h72: TrackHeadlineHorizon }[]
+  /** Collapse rate by verdict (SAFE, CAUTION, DANGER, UNKNOWN, NONE), with the base rate (ALL) last. */
+  byVerdict: { key: string; label: string; n: number; h24: TrackProportion; h72: TrackProportion }[]
+  baselines: { key: 'floor' | 'all'; label: string; rules: { key: string; label: string; inputKnown: number; h24: TrackCardRule; h72: TrackCardRule }[] }[]
+  commitments: {
+    enabled: boolean
+    account: string | null
+    hours: number
+    confirmed: number
+    /** The newest hour whose commitment is confirmed, or else the newest hour. */
+    latest: { hour: string; status: TrackCommitStatus; sha256: string | null; explorerUrl: string | null } | null
+    index: string
+  }
+  /** Paths on the API host. */
+  links: { page: string; report: string; method: string; commitments: string; samples: string }
+  attribution: Attribution
+}
+
+/* ---------------------------------------------------------------- seeker identity */
+
+/**
+ * GET /v1/seeker/:wallet — public chain facts about a wallet: its Seeker Genesis Token, its `.skr` name and its SKR
+ * balance. Never an entitlement by itself: the server decides perks from its own reads after Sign In With Solana.
+ */
+export interface SeekerProfileResponse {
+  wallet: string
+  /** The Seeker Genesis Tokens held, by member number. Null when Token-2022 accounts could not be read. */
+  sgt: { mint: string; memberNumber: number }[] | null
+  /** Null when no name was found, or when the lookup could not finish (see `skrNameLookup`). */
+  skrName: { name: string; primary: boolean; others: number } | null
+  /**
+   * `full`: the primary name and the owned names were read. `primary-only`: the owned-name scan was refused, so a
+   * wallet without a primary name may still hold names. `incomplete`: the primary name could not be read.
+   */
+  skrNameLookup: 'full' | 'primary-only' | 'incomplete'
+  /** `test-allowlist` only on development deployments that vouch for test wallets. */
+  sgtSource: 'chain' | 'test-allowlist'
+  checkedAt: string
+  /** The SGT mints, by member number. */
+  sgtMints: string[]
+  /** Null when the balance could not be read right now. */
+  skrBalance: number | null
+  tier: { level: 'seeker' | 'skr' | 'free'; alertLimit: number; reason: string }
+  /** True when the identity came from the server's store rather than a fresh chain read. */
+  cached: boolean
 }

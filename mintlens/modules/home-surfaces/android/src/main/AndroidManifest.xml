@@ -1,0 +1,33 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+  <application>
+    <!-- Home-screen widget "Watchdogs": renders from SharedPreferences the app writes after each watchdog poll.
+         No network, no JS and no extra permission. -->
+    <receiver
+      android:name="com.mintlens.homesurfaces.WatchdogWidgetProvider"
+      android:exported="false"
+      android:label="@string/home_widget_label">
+      <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+      </intent-filter>
+      <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/watchdog_widget_info" />
+    </receiver>
+
+    <!-- Quick Settings tile "X-Ray copied token": opens MintLens, which reads the clipboard in the foreground. -->
+    <service
+      android:name="com.mintlens.homesurfaces.XRayTileService"
+      android:exported="true"
+      android:icon="@drawable/home_surfaces_ic_tile"
+      android:label="@string/home_tile_label"
+      android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+      <intent-filter>
+        <action android:name="android.service.quicksettings.action.QS_TILE" />
+      </intent-filter>
+      <meta-data
+        android:name="android.service.quicksettings.ACTIVE_TILE"
+        android:value="false" />
+    </service>
+  </application>
+</manifest>

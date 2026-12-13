@@ -10,7 +10,7 @@ No runtime dependencies. Plain TypeScript on Web APIs, run directly by Node 22.1
 
 ```bash
 cp .dev.vars.example .dev.vars   # add a CoinGecko key, and a SESSION_SECRET for sign-in, watchdogs, stamps and swaps
-npm test                         # 134 tests, no network, no key
+npm test                         # 369 tests, no network, no key
 npm run dev                      # http://127.0.0.1:8787
 ```
 
@@ -22,7 +22,7 @@ With no `COINGECKO_API_KEY` the Worker calls CoinGecko without a key, and when t
 
 ```bash
 npx wrangler login
-npx wrangler kv namespace create ALERTS_KV      # paste the id into wrangler.toml and uncomment the block
+npx wrangler kv namespace create ALERTS_KV      # put its id in wrangler.toml, in place of the one there
 npx wrangler secret put COINGECKO_API_KEY       # required
 npx wrangler secret put SESSION_SECRET          # required: any long random string
 npx wrangler deploy
@@ -70,12 +70,15 @@ All responses are JSON with CoinGecko and GeckoTerminal attribution included. Er
 | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /v1/health`                                     | Status, data tier, feature flags (`sessions`, `swap`, `sponsoredStamps`, ...).                                                                                                            |
 | `GET /v1/health/rpc`                                 | Operator diagnostics: which Solana RPC endpoints this deployment can reach (hosts only) and why sponsored stamps are or are not on offer.                                                 |
-| `GET /v1/xray/:mint`                                 | The full X-Ray: identity, market, pools, order flow, holders, top traders, liquidity events, whale trades, contract safety, the risk result with every check, and which sources answered. An incomplete scan is sent with `Cache-Control: no-store`. A pool address answers 404 with `pool: { mint, symbol }`, the token that pool trades. |
+| `GET /v1/xray/:mint`                                 | The full X-Ray: identity, market, pools, order flow, holders, top traders, liquidity events, whale trades, contract safety, the risk result with every check, and which sources answered. An incomplete scan is sent with `Cache-Control: no-store`. A pool address answers 404 with `pool: { mint, symbol }`, the token that pool trades. Before CoinGecko publishes a new token's own liquidity, `market.poolReserveUsd` sums its pool reserves (complete pool lists only): an upper bound that can mark the token as thin, the same way the Radar card does, but never stands in for `liquidityUsd`. |
+| `GET /v1/xray/:mint/extra`                           | Two checks outside the score (`scored: false`). PumpSwap uses the on-chain LP counter, burn share and creator holdings. CoinGecko lock figures apply to Raydium, Meteora DAMM v2 and owner-verified DAMM v1. Exit states are `pullable`, `withdrawn`, `locked`, `partial`, `unlocked`, `curve`, `unclear` and `not_checked`. Concentrated and unknown pools return `unclear`. The ticker search folds lookalike characters before querying and ranks by listing, liquidity and pool age. States are `original`, `lookalikes`, `shared`, `largest`, `unique` and `not_checked`. Pool results last 60 s (10 min for locked, withdrawn and curve), ticker candidates 10 min and complete responses 60 s. Partial chain reads and missing checks use `no-store`. Worst-case budget including cache operations is 42 subrequests with three RPC endpoints or 44 with four. |
 | `GET /v1/ohlcv/:mint?range=1H\|6H\|1D\|1W\|1M&pool=` | Candles, oldest first, for the deepest pool or the one given.                                                                                                                             |
-| `GET /v1/radar?duration=5m\|1h\|6h\|24h`             | Trending, just-launched and vetted pools with quick-risk flags, tokenized stocks, SKR spotlight. `vettedState` says why the vetted list is missing; 503 when trending and new pools both failed. |
+| `GET /v1/radar?duration=5m\|1h\|6h\|24h`             | Trending, just-launched and vetted pools (listed on CoinGecko, good GT Score, socials, at least $200K in the pool) with quick-risk flags, tokenized stocks, SKR spotlight. `vettedState` says why the vetted list is missing; 503 when trending and new pools both failed. |
 | `GET /v1/rwa/:id`                                    | Tokenized-asset detail: tokens per chain, Solana listings with each token's premium or discount to CoinGecko's reference price, and where it trades (`venuesState` says why that list is missing). |
-| `GET /v1/search?q=`                                  | Tokens by name, ticker, mint or pool address. Addresses match in any case (DexScreener share links lowercase them): `addressMatch` says whether the query is a token or a pool, with the addresses correctly cased, and `hits[0]` is that token (for a pool, the side that is not SOL or a stablecoin, with the pool as `topPool`). An address that matches nothing returns no hits, unless it is a valid mixed-case address CoinGecko does not know yet. |
-| `GET /v1/wallet/:address`                            | Wallet audit: holdings with a quick risk verdict each, value at risk, PnL, SKR balance. `source` says whether balances came from CoinGecko or Solana RPC; `balancesState` and `pnlState` say why a CoinGecko part is missing. |
+| `GET /v1/search?q=`                                  | Tokens by name, ticker, mint or pool address. Addresses match in any case (DexScreener share links lowercase them): `addressMatch` says whether the query is a token or a pool, with the addresses correctly cased, and `hits[0]` is that token (for a pool, the side that is not SOL or a stablecoin, with the pool as `topPool`). An address that matches nothing returns no hits, unless it is a valid mixed-case address CoinGecko does not know yet. Tickers match without a cashtag, punctuation or case, so `WIF`, `wif` and `$WIF` all put dogwifhat (`$WIF`) first; a leading `$` is not sent upstream. |
+| `GET /v1/wallet/:address`                            | Wallet audit: holdings with a quick risk verdict each, value at risk, PnL, SKR balance. `source` says whether balances came from CoinGecko or Solana RPC; `balancesState` and `pnlState` say why a CoinGecko part is missing. On the Solana RPC path up to 60 mints are priced (SOL, then majors such as USDC, JUP and liquid-staking SOL, then the largest balances); the rest are listed unpriced and counted in `holdingsCount` and `unpricedCount`. |
+| `GET /v1/seeker/:wallet`                             | Server-side Seeker Genesis Token and `.skr` name lookup (cached when present; also warmed on SIWS sign-in). |
+| `GET /v1/track-record` · `/card` · `/method` · `/samples` · `/samples.csv` · `/commitments` | Live prospective accuracy benchmark: summary report, compact in-app card, canonical frozen Method v1 JSON (`X-Content-SHA256`), raw daily JSON/CSV exports, and hourly Solana devnet commitment index/canonical bytes. Independently verifiable with `node scripts/verify-commitment.mjs <YYYY-MM-DDTHH>`. |
 
 `SourceState` values: `ok`, `plan_restricted` (this server's CoinGecko plan lacks the endpoint), `rate_limited` and `unavailable` (did not answer this time, worth a retry), `not_found`, `not_tracked`, `skipped`.
 
@@ -103,6 +106,7 @@ All responses are JSON with CoinGecko and GeckoTerminal attribution included. Er
 
 | Status | `code`                  | Meaning                                                                                       |
 | ------ | ----------------------- | --------------------------------------------------------------------------------------------- |
+| 403    | `stamp_edited`          | The wallet modified a sponsored stamp outside the allowed compute-budget bounds; relayer refused to co-sign. |
 | 403    | `quote_tampered`        | The swap quote was edited after `/v1/swap/quote`, or was not issued by this server. Re-quote. |
 | 409    | `duplicate_alert`       | The same watchdog already exists.                                                             |
 | 409    | `condition_already_met` | The watchdog would fire at once; the message gives the current value.                         |
@@ -118,7 +122,7 @@ All responses are JSON with CoinGecko and GeckoTerminal attribution included. Er
 
 ### Pages
 
-`/` landing page, `/privacy`, `/terms`, `/icon.png` (the app identity icon wallets show), `/.well-known/assetlinks.json`.
+`/` landing page, `/track-record` live prospective accuracy report, `/privacy`, `/terms`, `/icon.png` (the app identity icon wallets show), `/.well-known/assetlinks.json`.
 
 ## How it protects the quota
 
@@ -144,20 +148,25 @@ Workers KV's free plan allows 1,000 writes a day, so the watchdog writes only wh
 ## Layout
 
 ```
-src/worker.ts     routing, rate limiting, cron entry
-src/upstream.ts   CoinGecko client: tiers, caching, in-flight sharing, rate limiting, error mapping
-src/xray.ts       X-Ray assembly and OHLCV
-src/scoring.ts    the risk engine
-src/market.ts     radar, tokenized assets, search
-src/wallet.ts     wallet audit
-src/alerts.ts     watchdog rules, evaluation, events, the cron round
-src/store.ts      Cloudflare KV with metadata, or an in-memory map in development
-src/auth.ts       SIWS challenge, verification, sessions
-src/stamp.ts      verdict Memo transactions, the devnet relayer and its daily quota
-src/swap.ts       Jupiter quote, guard, sealed quotes, transaction
-src/solana.ts     base58, Ed25519, transaction encoding, RPC
-src/contract.ts   request and response types, shared with the app
-test/             node:test suites with CoinGecko response fixtures
+src/worker.ts      routing, rate limiting, cron entry
+src/upstream.ts    CoinGecko client: tiers, caching, in-flight sharing, rate limiting, error mapping
+src/xray.ts        X-Ray assembly, extra checks and OHLCV
+src/scoring.ts     the risk engine
+src/lp.ts          PumpSwap on-chain LP burn/creator check and CoinGecko lock checks
+src/lookalike.ts   homoglyph-folding same-ticker copycat ranking
+src/trackrecord.ts prospective accuracy sampler, 24h/72h outcome evaluator and hourly Solana devnet commitments
+src/seeker.ts      Seeker Genesis Token & .skr domain server-side verification and alert tiering
+src/market.ts      radar, tokenized assets, search
+src/wallet.ts      wallet audit
+src/alerts.ts      watchdog rules, evaluation, events, the cron round
+src/store.ts       Cloudflare KV with metadata, or an in-memory map in development
+src/auth.ts        SIWS challenge, verification, sessions
+src/stamp.ts       verdict Memo transactions, the devnet relayer, bounded fee-edit checks and daily quota
+src/swap.ts        Jupiter quote, guard, CoinGecko fair-price check, sealed quotes, transaction
+src/solana.ts      base58, Ed25519, transaction encoding, RPC
+src/contract.ts    request and response types, shared with the app
+scripts/           relayer keygen and independent on-chain commitment verifier (verify-commitment.mjs)
+test/              node:test suites (369 tests) with CoinGecko response fixtures
 ```
 
 Data provided by [CoinGecko](https://www.coingecko.com/en/api). On-chain data provided by [GeckoTerminal](https://www.geckoterminal.com).

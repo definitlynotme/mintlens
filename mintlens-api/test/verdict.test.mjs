@@ -176,9 +176,14 @@ test('some powers are never excused, however established the token', () => {
   const confiscatory = scoreRisk(listed({ extensions: [ext('transfer_fee', 'Transfer tax 30%', 'fail', { feeBps: 3000 })] }))
   assert.equal(confiscatory.verdict, 'DANGER')
   assert.ok(confiscatory.criticalFlags.some((f) => /Transfer tax of 30%/.test(f)))
-  const concentrated = scoreRisk(listed({ top10Pct: 96 }))
+  // Ten wallets holding the whole supply is a deal-breaker on any token that has not earned trust...
+  const concentrated = scoreRisk(unlisted({ top10Pct: 96 }))
   assert.equal(concentrated.verdict, 'DANGER')
   assert.ok(concentrated.criticalFlags.some((f) => /96%/.test(f)))
+  // ...and on an established one (issuer, custody and exchange wallets) it still keeps the token out of "low risk".
+  const custodied = scoreRisk(listed({ top10Pct: 96 }))
+  assert.equal(custodied.verdict, 'CAUTION')
+  assert.deepEqual(custodied.criticalFlags, [])
 })
 
 test('valuation against liquidity is judged at any depth for an unlisted token, and the multiple is capped in text', () => {

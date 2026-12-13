@@ -68,7 +68,8 @@ export function Sheet({
             bounces={false}
             contentContainerStyle={{ gap: space.md }}
             keyboardShouldPersistTaps="handled"
-            showsVerticalScrollIndicator={false}
+            // On a short screen the main button can sit below the fold: a scrollbar that stays visible says so.
+            persistentScrollbar
           >
             {children}
           </ScrollView>

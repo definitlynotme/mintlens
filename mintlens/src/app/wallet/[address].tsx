@@ -6,10 +6,12 @@ import * as Clipboard from 'expo-clipboard'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useState } from 'react'
 import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { Attribution } from '@/components/attribution'
 import { ShareBar } from '@/components/charts'
 import { Screen, ScreenHeader } from '@/components/screen'
+import { isSourceGap, SourceNotice } from '@/components/source-notice'
 import { TokenAvatar } from '@/components/token-avatar'
 import {
   Card,
@@ -23,10 +25,10 @@ import {
   Tag,
   Txt,
 } from '@/components/ui'
-import { mainnetRpc } from '@/features/wallet/data-access/mainnet-rpc'
-import { useGetPrimarySkrDomain } from '@/features/wallet/data-access/use-get-primary-skr-domain'
+import { useMainnetRpc } from '@/features/wallet/data-access/mainnet-rpc'
 import { useHasSeekerGenesisToken } from '@/features/wallet/data-access/use-has-seeker-genesis-token'
-import type { HoldingFlag, WalletHolding } from '@/lib/api/contract'
+import { useSkrName } from '@/features/wallet/data-access/use-skr-name'
+import type { HoldingFlag, SourceState, WalletHolding } from '@/lib/api/contract'
 import { useWalletAudit } from '@/lib/api/hooks'
 import { describeError } from '@/lib/errors'
 import { isMintLike } from '@/lib/extract'
@@ -39,7 +41,7 @@ const FLAG_VIEW: Record<Exclude<HoldingFlag, 'ok'>, { color: string; label: stri
   illiquid: { label: 'Illiquid', color: colors.danger },
   hard_to_exit: { label: 'Hard to exit', color: colors.danger },
   dumping: { label: 'Dumping', color: colors.caution },
-  unpriced: { label: 'No market', color: colors.textMuted },
+  unpriced: { label: 'No price', color: colors.textMuted },
 }
 
 function HoldingRow({ holding, onPress }: { holding: WalletHolding; onPress: () => void }) {
@@ -60,7 +62,7 @@ function HoldingRow({ holding, onPress }: { holding: WalletHolding; onPress: () 
         </Txt>
         <Txt numberOfLines={1} variant="caption">
           {fmtAmount(holding.balance)}{' '}
-          {holding.liquidityUsd !== null ? `· pool liquidity ${fmtUsd(holding.liquidityUsd)}` : ''}
+          {holding.liquidityUsd !== null ? `· liquidity ${fmtUsd(holding.liquidityUsd)}` : ''}
         </Txt>
         {flags.length > 0 ? (
           <View style={styles.flags}>
@@ -83,17 +85,29 @@ function HoldingRow({ holding, onPress }: { holding: WalletHolding; onPress: () 
   )
 }
 
+/** Why the holdings came from Solana RPC rather than CoinGecko's wallet data. */
+function fallbackNote(state: SourceState | undefined): string {
+  const base = 'Balances are read from Solana and priced by CoinGecko'
+  if (state === 'plan_restricted') return `${base}: CoinGecko's wallet data needs the Analyst plan on the MintLens API.`
+  if (state === 'rate_limited' || state === 'unavailable')
+    return `${base}, because CoinGecko's wallet data did not answer this time.`
+  return `${base}.`
+}
+
 function Audit({ displayName, walletAddress }: { displayName: string | null; walletAddress: string }) {
   const router = useRouter()
+  const insets = useSafeAreaInsets()
   const notify = useNotify()
   const audit = useWalletAudit(walletAddress)
   const address = toAddress(walletAddress)
   const genesis = useHasSeekerGenesisToken(address)
-  const primaryName = useGetPrimarySkrDomain(address)
+  // Opened from a typed .skr name, the name is already known: skip the slower lookup.
+  const skrName = useSkrName(displayName ? null : walletAddress)
   const [refreshing, setRefreshing] = useState(false)
   const [showAll, setShowAll] = useState(false)
   const data = audit.data
-  const name = displayName ?? primaryName.data ?? null
+  // The name the user typed wins; otherwise the wallet's own .skr name, primary or held.
+  const name = displayName ?? skrName.data?.name ?? null
 
   async function refresh() {
     setRefreshing(true)
@@ -111,6 +125,16 @@ function Audit({ displayName, walletAddress }: { displayName: string | null; wal
 
   const holdings = data ? (showAll ? data.holdings : data.holdings.slice(0, 12)) : []
   const safeValue = data ? Math.max(0, data.totalValueUsd - data.flaggedValueUsd) : 0
+  // The tokens where this wallet locked in the most profit or loss, whichever way it went.
+  const biggestPnl = (data?.pnl?.tokens ?? [])
+    .filter((token) => token.realizedPnlUsd !== null)
+    .sort((a, b) => Math.abs(b.realizedPnlUsd ?? 0) - Math.abs(a.realizedPnlUsd ?? 0))
+    .slice(0, 5)
+  // A record CoinGecko answered with but that holds nothing: one line, not three tiles of zeros that read as
+  // "this wallet never traded".
+  const pnl = data?.pnl ?? null
+  const noRecord =
+    pnl !== null && pnl.tokens.length === 0 && !pnl.tokensTraded && !pnl.realizedUsd && !pnl.unrealizedUsd
 
   return (
     <>
@@ -120,7 +144,8 @@ function Audit({ displayName, walletAddress }: { displayName: string | null; wal
         title={name ?? 'Wallet audit'}
       />
       <ScrollView
-        contentContainerStyle={styles.content}
+        // Keeps the end of the page clear of the system navigation bar.
+        contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + space.xxl }]}
         refreshControl={
           <RefreshControl
             colors={[colors.mint]}
@@ -188,13 +213,33 @@ function Audit({ displayName, walletAddress }: { displayName: string | null; wal
                   tone={data.flaggedCount > 0 ? colors.danger : colors.safe}
                   value={String(data.flaggedCount)}
                 />
-                <StatTile label="No market" value={String(data.unpricedCount)} />
+                <StatTile label="No price" value={String(data.unpricedCount)} />
               </View>
             </Card>
 
-            {data.pnl ? (
+            {isSourceGap(data.pnlState) ? (
+              <SourceNotice
+                locked="Profit and loss history for any wallet unlocks when the MintLens API runs on the CoinGecko Analyst plan."
+                none="CoinGecko has no trading record for this wallet."
+                state={data.pnlState}
+                what="This wallet's trading record"
+              />
+            ) : data.pnl && noRecord ? (
               <Card>
                 <SectionHeader hint="From CoinGecko wallet PnL" title="Trading record" />
+                <Txt variant="small">CoinGecko has no trading record for this wallet.</Txt>
+              </Card>
+            ) : data.pnl ? (
+              <Card>
+                {/* Two tiles, not three: "Unrealized" needs half the card's width on a 360 dp screen. */}
+                <SectionHeader
+                  hint={
+                    data.pnl.tokensTraded === null
+                      ? 'From CoinGecko wallet PnL'
+                      : `From CoinGecko wallet PnL · ${data.pnl.tokensTraded} token${data.pnl.tokensTraded === 1 ? '' : 's'} traded`
+                  }
+                  title="Trading record"
+                />
                 <View style={styles.statRow}>
                   <StatTile
                     label="Realized"
@@ -206,12 +251,16 @@ function Audit({ displayName, walletAddress }: { displayName: string | null; wal
                     tone={changeColor(data.pnl.unrealizedUsd)}
                     value={fmtUsd(data.pnl.unrealizedUsd)}
                   />
-                  <StatTile
-                    label="Tokens"
-                    value={data.pnl.tokensTraded === null ? '—' : String(data.pnl.tokensTraded)}
-                  />
                 </View>
-                {data.pnl.tokens.slice(0, 5).map((token) => (
+                {biggestPnl.length > 0 ? (
+                  <View style={styles.pnlHeader}>
+                    <Txt style={{ flex: 1 }} variant="label">
+                      Largest realized PnL by token
+                    </Txt>
+                    <Txt variant="caption">locked in by selling</Txt>
+                  </View>
+                ) : null}
+                {biggestPnl.map((token) => (
                   <Pressable
                     key={token.mint}
                     onPress={() => router.push({ pathname: '/token/[mint]', params: { mint: token.mint } })}
@@ -226,21 +275,33 @@ function Audit({ displayName, walletAddress }: { displayName: string | null; wal
                   </Pressable>
                 ))}
               </Card>
+            ) : data.tier === 'analyst' ? (
+              <Notice
+                icon="cloud-offline"
+                message="CoinGecko did not answer for this wallet's trading record this time. Pull down to refresh."
+                tone={colors.caution}
+              />
             ) : (
               <Notice
                 icon="lock-closed"
-                message="Profit and loss history for any wallet unlocks when the MintLens API runs on the CoinGecko Analyst plan. Balances below are read from Solana and priced by CoinGecko."
+                message="Profit and loss history for any wallet unlocks when the MintLens API runs on the CoinGecko Analyst plan."
                 tone={colors.violet}
               />
             )}
 
             <Card>
               <SectionHeader hint="Flagged first · tap a token for its X-Ray" title="Holdings" />
+              {data.source === 'solana-rpc' ? (
+                <Txt style={{ marginBottom: space.sm }} variant="caption">
+                  {fallbackNote(data.balancesState)}
+                </Txt>
+              ) : null}
               {holdings.length === 0 ? (
                 <Txt variant="small">This wallet holds no tokens on Solana mainnet.</Txt>
               ) : (
                 holdings.map((holding, index) => (
-                  <View key={holding.mint}>
+                  // SOL and a wrapped-SOL token account share a mint: the native flag keeps their keys apart.
+                  <View key={`${holding.mint}-${holding.isNative ? 'native' : 'token'}`}>
                     {index > 0 ? <Divider /> : null}
                     <HoldingRow
                       holding={holding}
@@ -256,13 +317,19 @@ function Audit({ displayName, walletAddress }: { displayName: string | null; wal
                   </Txt>
                 </Pressable>
               ) : null}
+              {showAll && data.holdingsCount > data.holdings.length ? (
+                <Txt style={{ textAlign: 'center' }} variant="caption">
+                  The {data.holdings.length} largest of {data.holdingsCount} holdings are listed.
+                </Txt>
+              ) : null}
             </Card>
 
             <View style={styles.legend}>
               <Ionicons color={colors.textMuted} name="information-circle-outline" size={14} />
               <Txt style={{ flex: 1 }} variant="caption">
                 Illiquid: under $10K of pool liquidity. Hard to exit: the position is 10% or more of the pool. Dumping:
-                down 30% or more in 24 hours.
+                down 30% or more in 24 hours. No price: CoinGecko has none, or the wallet holds more tokens than one
+                audit prices (60).
               </Txt>
             </View>
             <Attribution tier={data.tier} />
@@ -277,10 +344,11 @@ export default function WalletRoute() {
   const params = useLocalSearchParams<{ address: string }>()
   const raw = (Array.isArray(params.address) ? params.address[0] : (params.address ?? '')).trim()
   const isName = /\.skr$/i.test(raw)
+  const mainnet = useMainnetRpc()
   const resolved = useQuery({
     enabled: isName,
-    queryFn: () => resolveSkrDomain(mainnetRpc, raw.toLowerCase()),
-    queryKey: ['resolve-skr', raw.toLowerCase()],
+    queryFn: () => resolveSkrDomain(mainnet.rpc, raw.toLowerCase()),
+    queryKey: ['resolve-skr', raw.toLowerCase(), mainnet.url],
     staleTime: 10 * 60_000,
   })
 
@@ -338,6 +406,7 @@ const styles = StyleSheet.create({
   flags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   statRow: { flexDirection: 'row', gap: 8 },
   holding: { flexDirection: 'row', alignItems: 'center', gap: space.md, paddingVertical: 10 },
+  pnlHeader: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: space.lg },
   pnlRow: { flexDirection: 'row', alignItems: 'center', gap: space.md, paddingTop: 12 },
   more: { alignSelf: 'center', paddingVertical: 8, paddingHorizontal: 12 },
   legend: { flexDirection: 'row', alignItems: 'flex-start', gap: 8 },

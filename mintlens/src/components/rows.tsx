@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, View } from 'react-native'
 
 import { Sparkline } from '@/components/charts'
 import { TokenAvatar } from '@/components/token-avatar'
-import { Txt } from '@/components/ui'
+import { Tag, Txt } from '@/components/ui'
 import { VerdictBadge } from '@/components/verdict'
 import type { PoolCard, RwaCard, SearchHit } from '@/lib/api/contract'
 import { fmtAge, fmtPct, fmtPrice, fmtUsd, timeAgo } from '@/lib/format'
@@ -65,17 +65,26 @@ export function ScanRow({
 }
 
 export function SearchRow({ hit, onPress }: { hit: SearchHit; onPress: () => void }) {
+  // Look-alike tokens copy a real token's ticker, name and artwork; a CoinGecko listing is what tells the real one
+  // apart. Unlisted hits carry no liquidity figure (one pool's reserve would overstate it). Older API builds say
+  // neither, and those rows stay as they were. The figure is the top pool's size (its reserve, both sides), labelled
+  // "pool" so it is not read as the token's liquidity across all pools, which the X-Ray shows.
+  const verified = hit.verified
   return (
     <RowShell onPress={onPress}>
       <TokenAvatar size={38} symbol={hit.symbol} uri={hit.imageUrl} />
       <View style={styles.main}>
-        <Txt numberOfLines={1} variant="bodyStrong">
-          {hit.symbol}
-        </Txt>
+        <View style={styles.title}>
+          <Txt numberOfLines={1} style={{ flexShrink: 1 }} variant="bodyStrong">
+            {hit.symbol}
+          </Txt>
+          {verified === true ? <Tag color={colors.cyan} icon="ribbon" label="CoinGecko listed" /> : null}
+          {verified === false ? <Tag color={colors.caution} icon="alert-circle" label="Unlisted" /> : null}
+        </View>
         <Txt numberOfLines={1} variant="caption">
           {hit.name}
           {hit.dex ? ` · ${hit.dex}` : ''}
-          {hit.liquidityUsd !== null ? ` · liq ${fmtUsd(hit.liquidityUsd)}` : ''}
+          {hit.liquidityUsd !== null && verified !== false ? ` · pool ${fmtUsd(hit.liquidityUsd)}` : ''}
         </Txt>
       </View>
       <View style={styles.right}>
@@ -120,10 +129,11 @@ export function PoolRow({
           </Txt>
         </Txt>
         <Txt numberOfLines={1} variant="caption">
-          {fmtAge(pool.ageHours)} · liq {fmtUsd(pool.liquidityUsd)} · vol {fmtUsd(pool.volume24hUsd)}
+          {fmtAge(pool.ageHours)} · pool {fmtUsd(pool.liquidityUsd)} · vol {fmtUsd(pool.volume24hUsd)}
         </Txt>
+        {/* Risk reasons get a second line rather than lose their ends next to a wide price. */}
         {pool.quickRisk.reasons.length > 0 ? (
-          <Txt color={risk} numberOfLines={1} variant="caption">
+          <Txt color={risk} numberOfLines={2} variant="caption">
             {pool.quickRisk.reasons.slice(0, 2).join(' · ')}
           </Txt>
         ) : null}
@@ -168,6 +178,7 @@ export function RwaRow({ asset, onPress }: { asset: RwaCard; onPress: () => void
 const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: space.md, paddingVertical: 10 },
   main: { flex: 1, minWidth: 0, gap: 1 },
+  title: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   right: { alignItems: 'flex-end', gap: 2 },
   riskDot: {
     position: 'absolute',

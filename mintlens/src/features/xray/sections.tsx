@@ -5,7 +5,7 @@ import { useRouter } from 'expo-router'
 import { useEffect, useState, type ReactNode } from 'react'
 import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native'
 
-import { PriceChart, ShareBar, Sparkline } from '@/components/charts'
+import { canDraw, PriceChart, ShareBar, Sparkline } from '@/components/charts'
 import { TokenAvatar } from '@/components/token-avatar'
 import {
   Card,
@@ -30,8 +30,20 @@ import type {
   SourceStatus,
   XRayResponse,
 } from '@/lib/api/contract'
-import { fmtAge, fmtCount, fmtPct, fmtPrice, fmtShare, fmtUsd, shortAddress, timeAgo } from '@/lib/format'
+import {
+  fmtAge,
+  fmtBps,
+  fmtCount,
+  fmtMultiple,
+  fmtPct,
+  fmtPrice,
+  fmtShare,
+  fmtUsd,
+  shortAddress,
+  timeAgo,
+} from '@/lib/format'
 import { haptic } from '@/lib/haptics'
+import { useTicker } from '@/lib/hooks'
 import { useNotify } from '@/lib/notify'
 import { alpha, changeColor, colors, radius, severityColor, space, verdictColor } from '@/lib/theme'
 
@@ -47,7 +59,7 @@ function Gap({ state, what }: { state: SourceState | null; what: string }) {
     return (
       <Notice
         icon="lock-closed"
-        message={`${what} unlocks when the MintLens API runs on the CoinGecko Analyst plan.`}
+        message={`${what}: available when the MintLens API runs on the CoinGecko Analyst plan.`}
         tone={colors.violet}
       />
     )
@@ -172,6 +184,17 @@ export function Hero({ xray }: { xray: XRayResponse }) {
   // A pool with nothing left in it still reports a price: the last trade against an empty reserve.
   // Nobody can sell at it, so a green "+13,000% 24h" next to it would be the most misleading line on the screen.
   const noMarket = market.liquidityUsd !== null && market.liquidityUsd < 1
+  // The issuer powers still live, by the same security data the checks read. Unknown is not claimed.
+  const mintPower = xray.security.mintAuthority === true
+  const freezePower = xray.security.freezeAuthority === true
+  const powers =
+    mintPower && freezePower
+      ? ' Its mint and freeze authorities are read as normal issuer powers.'
+      : mintPower
+        ? ' Its mint authority is read as a normal issuer power.'
+        : freezePower
+          ? ' Its freeze authority is read as a normal issuer power.'
+          : ''
   return (
     <Card style={[styles.heroCard, { borderColor: alpha(tone, 0.4) }]}>
       <View style={styles.heroTop}>
@@ -217,6 +240,16 @@ export function Hero({ xray }: { xray: XRayResponse }) {
       <Txt style={{ textAlign: 'center', marginTop: 4 }} variant="body">
         {risk.summary}
       </Txt>
+      {risk.trusted === true ? (
+        // The rule that applied, not praise. The second sentence names the issuer powers it still has, if any: why a
+        // token with them can still score well.
+        <View style={styles.trustedNote}>
+          <Ionicons color={colors.textSecondary} name="information-circle-outline" size={15} style={{ marginTop: 1 }} />
+          <Txt color={colors.textSecondary} style={{ flex: 1 }} variant="caption">
+            {`Established project: listed on CoinGecko, trading for 30+ days, with at least $100K of liquidity.${powers}`}
+          </Txt>
+        </View>
+      ) : null}
 
       <View style={styles.heroTags}>
         <Tag
@@ -224,9 +257,20 @@ export function Hero({ xray }: { xray: XRayResponse }) {
           icon="layers"
           label={`${risk.coverage.available}/${risk.coverage.total} signals`}
         />
-        {onchain === true ? <Tag color={colors.mint} icon="shield-checkmark" label="Verified on Solana RPC" /> : null}
+        {/* A fact about where the data came from, not a seal of approval: neutral, whatever the verdict. */}
+        {onchain === true ? (
+          <Tag color={colors.textSecondary} icon="cube-outline" label="Authorities read on-chain" />
+        ) : null}
         {onchain === false ? <Tag color={colors.caution} icon="alert" label="RPC disagrees with API" /> : null}
         {token.verified ? <Tag color={colors.cyan} icon="ribbon" label="Listed on CoinGecko" /> : null}
+        {/* About the project's listing details, never about safety: neutral, like the on-chain tag. */}
+        {token.gtVerified === true ? (
+          <Tag
+            color={colors.textSecondary}
+            icon="document-text-outline"
+            label="Project info verified on GeckoTerminal"
+          />
+        ) : null}
       </View>
 
       {xray.stale ? (
@@ -278,20 +322,70 @@ const RANGES: readonly { label: string; value: ChartRange }[] = [
 
 export function ChartSection({ xray }: { xray: XRayResponse }) {
   const [range, setRange] = useState<ChartRange>('1D')
+  // Until settled, a default range without a chart gives way once: to the first hour when that has one (a token
+  // that just launched), else to the month (one that stopped trading). Settled for good once decided or picked.
+  const [settled, setSettled] = useState(false)
+  // No range has enough trades for a chart: the card shrinks to one line.
+  const [bare, setBare] = useState(false)
   const pool = xray.pools[0]?.address ?? null
+  const nowSeconds = useTicker(60_000) / 1000
   const ohlcv = useOhlcv(xray.mint, range, pool)
+  const current = ohlcv.data?.range === range ? ohlcv.data : undefined
   const loading = ohlcv.isPending || (ohlcv.isFetching && ohlcv.data?.range !== range)
+
+  const fallback = !settled && range === '1D' && current !== undefined && !canDraw(current.candles, '1D', nowSeconds)
+  const hour = useOhlcv(fallback && current?.pool ? xray.mint : null, '1H', pool)
+  const hourCandles = hour.data?.range === '1H' ? hour.data.candles : undefined
+  const hourEmpty = hourCandles !== undefined && !canDraw(hourCandles, '1H', nowSeconds)
+  const month = useOhlcv(fallback && hourEmpty ? xray.mint : null, '1M', pool)
+  const monthCandles = month.data?.range === '1M' ? month.data.candles : undefined
+
+  if (!settled && current !== undefined) {
+    if (!fallback || hour.isError || month.isError) setSettled(true)
+    else if (current.pool === null) {
+      // No pool trades it at all: nothing to look for in other ranges.
+      setBare(true)
+      setSettled(true)
+    } else if (hourCandles !== undefined && !hourEmpty) {
+      setRange('1H')
+      setSettled(true)
+    } else if (monthCandles !== undefined) {
+      if (canDraw(monthCandles, '1M', nowSeconds)) setRange('1M')
+      else setBare(true)
+      setSettled(true)
+    }
+  }
+
+  if (bare)
+    return (
+      <Card>
+        <View style={styles.chartBare}>
+          <Ionicons color={colors.textMuted} name="pulse" size={20} />
+          <Txt variant="small">No price chart yet: too few trades.</Txt>
+        </View>
+      </Card>
+    )
   return (
     <Card>
       <PriceChart
-        candles={ohlcv.data?.range === range ? ohlcv.data.candles : undefined}
+        candles={current?.candles}
         failed={ohlcv.isError}
-        loading={loading}
+        liveChange24h={xray.market.change.h24}
+        livePrice={xray.market.priceUsd}
+        // While other ranges are being looked at, a placeholder rather than a flash of "no history".
+        loading={loading || fallback}
         onRetry={() => void ohlcv.refetch()}
         range={range}
       />
       <View style={{ marginTop: space.md }}>
-        <Segmented onChange={setRange} options={RANGES} value={range} />
+        <Segmented
+          onChange={(next) => {
+            setSettled(true)
+            setRange(next)
+          }}
+          options={RANGES}
+          value={range}
+        />
       </View>
       <Txt style={{ marginTop: 8 }} variant="caption">
         {pool ? `OHLCV from ${xray.pools[0].dex} · ${xray.pools[0].name}` : 'OHLCV from the deepest pool'} · hold and
@@ -303,32 +397,32 @@ export function ChartSection({ xray }: { xray: XRayResponse }) {
 
 export function StatsGrid({ xray }: { xray: XRayResponse }) {
   const { holders, market, security } = xray
-  // A drained pool reports a reserve of a fraction of a cent: ratios against it are meaningless.
-  const backed = (market.liquidityUsd ?? 0) >= 1
-  const ratio = backed && market.fdvUsd ? market.fdvUsd / (market.liquidityUsd as number) : null
-  const turnover = backed && market.volume24hUsd ? market.volume24hUsd / (market.liquidityUsd as number) : null
-  const times = (value: number) =>
-    value >= 10_000
-      ? '>10,000×'
-      : value >= 100
-        ? `${Math.round(value).toLocaleString('en-US')}×`
-        : `${value.toFixed(1)}×`
+  const liquidity = market.liquidityUsd
+  // A drained pool reports a reserve of a fraction of a cent: ratios against it are meaningless. Unknown liquidity
+  // (null) says nothing either way: no ratio, no turnover and no "nothing behind it".
+  const backed = liquidity !== null && liquidity >= 1
+  const drained = liquidity !== null && liquidity < 1
+  const ratio = backed && market.fdvUsd ? market.fdvUsd / liquidity : null
+  const turnover = backed && market.volume24hUsd ? market.volume24hUsd / liquidity : null
+  // No liquidity for the token itself: its pools' combined reserves (both sides) cap it, shown as a cap and never as
+  // the liquidity. Every other reader of the liquidity (watchdog baselines, swap, pools) keeps `liquidityUsd`.
+  const ceiling = liquidity === null && typeof market.poolReserveUsd === 'number' ? market.poolReserveUsd : null
   return (
     <View style={{ gap: 8 }}>
       <View style={styles.statRow}>
         <StatTile
           label="Liquidity"
           sub={`${market.poolCount} pool${market.poolCount === 1 ? '' : 's'}`}
-          value={fmtUsd(market.liquidityUsd)}
+          value={ceiling !== null ? `≤ ${fmtUsd(ceiling)}` : fmtUsd(liquidity)}
         />
         <StatTile
           label="FDV"
-          sub={ratio ? `${times(ratio)} liquidity` : market.fdvUsd && !backed ? 'nothing behind it' : undefined}
+          sub={ratio ? `${fmtMultiple(ratio)} liquidity` : market.fdvUsd && drained ? 'nothing behind it' : undefined}
           value={fmtUsd(market.fdvUsd)}
         />
         <StatTile
           label="24h volume"
-          sub={turnover ? `${times(turnover)} turnover` : undefined}
+          sub={turnover ? `${fmtMultiple(turnover)} turnover` : undefined}
           value={fmtUsd(market.volume24hUsd)}
         />
       </View>
@@ -344,7 +438,16 @@ export function StatsGrid({ xray }: { xray: XRayResponse }) {
           }
           value={fmtCount(holders.count)}
         />
-        <StatTile label="Oldest pool" sub="since launch" value={fmtAge(market.oldestPoolAgeHours)} />
+        {/* With a full page of pools listed, the oldest one shown need not be the first one ever. */}
+        <StatTile
+          label="Pool age"
+          sub={market.oldestPoolAgeIsLowerBound === true ? 'or older' : 'since launch'}
+          value={
+            market.oldestPoolAgeIsLowerBound === true && market.oldestPoolAgeHours !== null
+              ? `${fmtAge(market.oldestPoolAgeHours)}+`
+              : fmtAge(market.oldestPoolAgeHours)
+          }
+        />
         <StatTile
           label="GT score"
           sub="GeckoTerminal"
@@ -397,9 +500,7 @@ function CheckRow({ check }: { check: RiskCheck }) {
           ) : null}
         </View>
         <Txt variant="small">{check.detail}</Txt>
-        <Txt color={colors.textFaint} variant="caption">
-          Source: {SOURCE_LABEL[check.source]}
-        </Txt>
+        <Txt variant="caption">Source: {SOURCE_LABEL[check.source]}</Txt>
       </View>
     </View>
   )
@@ -536,7 +637,7 @@ export function HoldersSection({ xray }: { xray: XRayResponse }) {
             ) : null}
           </View>
         ) : (
-          <Gap state={stateOf(xray, 'top_holders')} what="The list of largest wallets, with their profit and loss," />
+          <Gap state={stateOf(xray, 'top_holders')} what="Largest holders and their profit and loss" />
         )}
       </View>
     </SectionCard>
@@ -583,11 +684,11 @@ function FlowBars({ flow }: { flow: FlowWindow }) {
           <Txt variant="caption">{fmtCount(flow.sellers)} sellers</Txt>
         </View>
       </View>
-      {sellShare !== null ? (
-        <Txt variant="caption">
-          {total === 0 ? 'No trades in this window.' : `${Math.round(sellShare)}% of trades in this window were sells.`}
-        </Txt>
-      ) : null}
+      <Txt variant="caption">
+        {sellShare === null
+          ? 'No trades in this window.'
+          : `${fmtShare(sellShare, 0)} of trades in this window were sells.`}
+      </Txt>
     </View>
   )
 }
@@ -606,6 +707,14 @@ export function FlowSection({ xray }: { xray: XRayResponse }) {
 }
 
 /* ------------------------------------------------------------- liquidity */
+
+/**
+ * The stretch of time the LP figures cover: a full day, or less when CoinGecko's latest page of events all
+ * fall inside it.
+ */
+function windowOf(hours: number | undefined): string {
+  return hours === undefined || !Number.isFinite(hours) || hours >= 23.5 ? '24h' : fmtAge(hours)
+}
 
 export function LiquiditySection({ xray }: { xray: XRayResponse }) {
   const [showAll, setShowAll] = useState(false)
@@ -646,7 +755,7 @@ export function LiquiditySection({ xray }: { xray: XRayResponse }) {
           <View style={{ gap: 10 }}>
             <View style={styles.inline}>
               <Txt style={{ flex: 1 }} variant="label">
-                LP adds and removes · 24h
+                LP adds and removes · last {windowOf(liquidity.windowHours)}
               </Txt>
               {liquidity.drainPct !== null && liquidity.drainPct > 0 ? (
                 <Tag
@@ -670,8 +779,9 @@ export function LiquiditySection({ xray }: { xray: XRayResponse }) {
                 −{fmtUsd(liquidity.removedUsd)} removed
               </Txt>
             </View>
-            {liquidity.events.slice(0, 5).map((event) => (
-              <View key={`${event.txHash}-${event.kind}`} style={styles.eventRow}>
+            {liquidity.events.slice(0, 5).map((event, index) => (
+              // One transaction can add or remove in more than one pool: the position keeps keys unique.
+              <View key={`${event.txHash}-${event.kind}-${index}`} style={styles.eventRow}>
                 <Ionicons
                   color={event.kind === 'add' ? colors.safe : colors.danger}
                   name={event.kind === 'add' ? 'add-circle' : 'remove-circle'}
@@ -684,7 +794,9 @@ export function LiquiditySection({ xray }: { xray: XRayResponse }) {
               </View>
             ))}
             {liquidity.events.length === 0 ? (
-              <Txt variant="caption">No liquidity was added or removed in the last 24 hours.</Txt>
+              <Txt variant="caption">
+                No liquidity was added or removed in the last {windowOf(liquidity.windowHours)}.
+              </Txt>
             ) : null}
           </View>
         ) : stateOf(xray, 'liquidity_events') === 'not_tracked' ? (
@@ -706,16 +818,19 @@ export function WhaleTape({ xray }: { xray: XRayResponse }) {
   const router = useRouter()
   const trades = xray.whaleTrades.slice(0, 8)
   if (trades.length === 0 && stateOf(xray, 'trades') === 'ok') return null
+  // The API's size floor scales with pool depth (as low as $100), so these are the biggest recent
+  // trades, not necessarily whale-sized ones: the title stays neutral.
   return (
-    <SectionCard hint="Largest recent trades in the deepest pool" title="Whale tape">
+    <SectionCard hint="Biggest recent buys and sells in the deepest pool" title="Largest trades">
       {trades.length === 0 ? (
         <Gap state={stateOf(xray, 'trades')} what="Large trades" />
       ) : (
         <View>
-          {trades.map((trade) => (
+          {trades.map((trade, index) => (
             <AddressRow
               address={trade.wallet}
-              key={`${trade.txHash}-${trade.kind}-${trade.usd}`}
+              // A routed swap can cross the same pool twice in one transaction: the position keeps keys unique.
+              key={`${trade.txHash}-${trade.kind}-${index}`}
               onPress={() => router.push({ pathname: '/wallet/[address]', params: { address: trade.wallet } })}
             >
               <Txt variant="caption">{timeAgo(trade.at)}</Txt>
@@ -759,7 +874,11 @@ export function SmartMoney({ xray }: { xray: XRayResponse }) {
                     {fmtUsd(trader.realizedPnlUsd)}
                   </Txt>
                   <Txt variant="caption">
-                    {exited ? 'sold out' : `still holding ${fmtUsd(trader.unrealizedPnlUsd, '$0')} PnL`}
+                    {exited
+                      ? 'sold out'
+                      : trader.unrealizedPnlUsd === null
+                        ? 'still holding'
+                        : `still holding · ${trader.unrealizedPnlUsd >= 0 ? '+' : ''}${fmtUsd(trader.unrealizedPnlUsd)} unrealized`}
                   </Txt>
                 </View>
               </AddressRow>
@@ -852,20 +971,32 @@ export function SecuritySection({ xray }: { xray: XRayResponse }) {
       {security.extensions.length > 0 ? (
         <View style={{ marginTop: space.md, gap: 8 }}>
           <Txt variant="label">Token-2022 extensions</Txt>
-          {security.extensions.map((extension) => (
-            <View key={extension.id} style={styles.flagRow}>
-              <Ionicons
-                color={severityColor(extension.severity)}
-                name={SEVERITY_ICON[extension.severity]}
-                size={16}
-                style={{ marginTop: 1 }}
-              />
-              <View style={{ flex: 1 }}>
-                <Txt variant="smallStrong">{extension.label}</Txt>
-                <Txt variant="caption">{extension.detail}</Txt>
+          {security.extensions.map((extension) => {
+            // A transfer fee is a number the buyer pays on every move: show it as one.
+            const fee =
+              extension.id === 'transfer_fee' && typeof extension.feeBps === 'number' && extension.feeBps >= 0
+                ? extension.feeBps
+                : null
+            return (
+              <View key={extension.id} style={styles.flagRow}>
+                <Ionicons
+                  color={severityColor(extension.severity)}
+                  name={SEVERITY_ICON[extension.severity]}
+                  size={16}
+                  style={{ marginTop: 1 }}
+                />
+                <View style={{ flex: 1 }}>
+                  <Txt variant="smallStrong">{fee !== null && fee > 0 ? 'Transfer fee' : extension.label}</Txt>
+                  <Txt variant="caption">{extension.detail}</Txt>
+                </View>
+                {fee !== null ? (
+                  <Txt color={severityColor(extension.severity)} variant="number">
+                    {fee > 0 ? fmtBps(fee) : '0% now'}
+                  </Txt>
+                ) : null}
               </View>
-            </View>
-          ))}
+            )
+          })}
         </View>
       ) : null}
 
@@ -1049,6 +1180,7 @@ const styles = StyleSheet.create({
   heroCard: { paddingVertical: space.xl, gap: 4 },
   heroTop: { flexDirection: 'row', alignItems: 'center', gap: space.md },
   heroTags: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8, marginTop: space.md },
+  trustedNote: { flexDirection: 'row', alignItems: 'flex-start', gap: 6, marginTop: space.sm },
   loadingRing: {
     alignSelf: 'center',
     width: 150,
@@ -1063,6 +1195,7 @@ const styles = StyleSheet.create({
   flagRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 10 },
   flagDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.danger, marginTop: 7 },
   statRow: { flexDirection: 'row', gap: 8 },
+  chartBare: { minHeight: 72, alignItems: 'center', justifyContent: 'center', gap: 6 },
   checkRow: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
   togglePassed: {
     flexDirection: 'row',

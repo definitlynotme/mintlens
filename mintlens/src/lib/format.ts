@@ -1,4 +1,11 @@
+/**
+ * Every number MintLens shows goes through here, so a token priced at 0.00000002, an FDV of a trillion and a
+ * 40,000% pump all read the same way on every screen.
+ */
+
 const SUBSCRIPT = ['₀', '₁', '₂', '₃', '₄', '₅', '₆', '₇', '₈', '₉']
+/** A real minus sign, as wide as the plus it stands opposite. */
+const MINUS = '−'
 
 function subscript(n: number): string {
   return String(n)
@@ -7,79 +14,162 @@ function subscript(n: number): string {
     .join('')
 }
 
+const isNumber = (value: number | null | undefined): value is number =>
+  value !== null && value !== undefined && Number.isFinite(value)
+
+type Suffix = 'K' | 'M' | 'B' | 'T'
+const UNITS: readonly { at: number; suffix: Suffix }[] = [
+  { at: 1e12, suffix: 'T' },
+  { at: 1e9, suffix: 'B' },
+  { at: 1e6, suffix: 'M' },
+  { at: 1e3, suffix: 'K' },
+]
+
+/** `value` with the decimals `digitsFor` asks for, checked again after rounding (9.996 at "2 below 10" is "10.0"). */
+function fixed(value: number, digitsFor: (value: number) => number): string {
+  const digits = digitsFor(value)
+  const first = value.toFixed(digits)
+  const again = digitsFor(Number(first))
+  return again === digits ? first : value.toFixed(again)
+}
+
+/**
+ * `abs` (about 1,000 or more) in K, M, B or T. The unit is chosen after rounding, so 999,999 reads "1.00M" rather
+ * than "1000.0K".
+ */
+function withUnit(abs: number, digitsFor: (value: number, suffix: Suffix) => number): string {
+  let index = UNITS.findIndex((unit) => abs >= unit.at)
+  if (index < 0) index = UNITS.length - 1
+  const format = (at: number) => fixed(abs / UNITS[at].at, (value) => digitsFor(value, UNITS[at].suffix))
+  let text = format(index)
+  if (Number(text) >= 1000 && index > 0) {
+    index -= 1
+    text = format(index)
+  }
+  return `${text}${UNITS[index].suffix}`
+}
+
+/**
+ * A number far below 1 with its run of zeros written as a subscript (the trader convention): 0.0000123 is
+ * "0.0₄123". `zeros` is how many zeros follow the decimal point.
+ */
+function tiny(abs: number, significant: number, trim: boolean): { text: string; zeros: number } {
+  let zeros = -Math.floor(Math.log10(abs)) - 1
+  let digits = Math.round(abs * 10 ** (zeros + significant))
+  // 0.000099996 rounds up a digit: carry into the zero count instead of dropping one.
+  if (digits >= 10 ** significant) {
+    zeros -= 1
+    digits = Math.round(digits / 10)
+  }
+  let body = String(digits).padStart(significant, '0')
+  if (trim) body = body.replace(/0+$/, '') || '0'
+  return { text: `0.0${subscript(zeros)}${body}`, zeros }
+}
+
+/** Dollar amounts: liquidity, volume, FDV, PnL. "$1.23M", "−$420.50", "<$0.01". */
 export function fmtUsd(value: number | null | undefined, fallback = '—'): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return fallback
+  if (!isNumber(value)) return fallback
   const abs = Math.abs(value)
-  const sign = value < 0 ? '-' : ''
-  if (abs >= 1e12) return `${sign}$${(abs / 1e12).toFixed(2)}T`
-  if (abs >= 1e9) return `${sign}$${(abs / 1e9).toFixed(abs >= 1e10 ? 1 : 2)}B`
-  if (abs >= 1e6) return `${sign}$${(abs / 1e6).toFixed(abs >= 1e7 ? 1 : 2)}M`
-  if (abs >= 1e3) return `${sign}$${(abs / 1e3).toFixed(abs >= 1e4 ? 1 : 2)}K`
+  const sign = value < 0 ? MINUS : ''
+  // Only broken data gets this far (an FDV from a supply of 10^20): say "a lot" instead of printing it.
+  if (abs >= 999.5e12) return value < 0 ? `<${MINUS}$999T` : '>$999T'
+  if (abs >= 999.995) return `${sign}$${withUnit(abs, (scaled) => (scaled >= 10 ? 1 : 2))}`
   if (abs >= 0.01) return `${sign}$${abs.toFixed(2)}`
   // A drained pool reports a reserve like 7.9e-7: below a cent, an amount is as good as nothing.
   return abs === 0 ? '$0' : '<$0.01'
 }
 
 /**
- * Token prices span 12 orders of magnitude. Tiny prices use the trader convention
- * `$0.0₅2135` (five zeros after the decimal point) instead of scientific notation.
+ * Token prices span 20 orders of magnitude. Tiny prices use the trader convention `$0.0₅2135` (five zeros after
+ * the decimal point) instead of scientific notation; absurd ones are shortened like amounts.
  */
 export function fmtPrice(value: number | null | undefined, fallback = '—'): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return fallback
+  if (!isNumber(value)) return fallback
   const abs = Math.abs(value)
   if (abs === 0) return '$0'
-  if (abs >= 1000) return `$${abs.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 })}`
-  if (abs >= 1) return `$${abs.toFixed(abs >= 10 ? 2 : 3)}`
-  if (abs >= 0.01) return `$${abs.toFixed(4)}`
+  if (abs >= 999.5e12) return '>$999T'
+  if (abs >= 999_999.995) return `$${withUnit(abs, (scaled) => (scaled >= 100 ? 1 : 2))}`
+  if (abs >= 999.995) return `$${abs.toLocaleString('en-US', { maximumFractionDigits: 2, minimumFractionDigits: 2 })}`
+  if (abs >= 0.99995) return `$${fixed(abs, (scaled) => (scaled >= 10 ? 2 : 3))}`
+  if (abs >= 0.0099995) return `$${abs.toFixed(4)}`
   if (abs >= 0.0001) return `$${abs.toFixed(6)}`
-  let zeros = -Math.floor(Math.log10(abs)) - 1
-  let scaled = Math.round(abs * 10 ** (zeros + 4))
-  // 0.000099996 rounds up to five digits: carry into the zero count instead of dropping a digit.
-  if (scaled >= 10_000) {
-    zeros -= 1
-    scaled = Math.round(scaled / 10)
-  }
-  if (zeros < 4) return `$${abs.toFixed(6)}`
-  return `$0.0${subscript(zeros)}${scaled.toString().padStart(4, '0')}`
+  const small = tiny(abs, 4, false)
+  return small.zeros < 4 ? `$${abs.toFixed(6)}` : `$${small.text}`
 }
 
+/**
+ * Signed changes: "+12.4%", "−3.0%", "+1,250%", "+48K%". A change that rounds to nothing has no direction.
+ * `digits` applies below 100%.
+ */
 export function fmtPct(value: number | null | undefined, digits = 1, fallback = '—'): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return fallback
+  if (!isNumber(value)) return fallback
   const abs = Math.abs(value)
-  const body = abs >= 1000 ? `${Math.round(abs).toLocaleString('en-US')}` : abs.toFixed(abs >= 100 ? 0 : digits)
-  return `${value > 0 ? '+' : value < 0 ? '−' : ''}${body}%`
+  const body =
+    abs >= 99_999.5
+      ? withUnit(abs, (scaled) => (scaled >= 100 ? 0 : 1))
+      : abs >= 999.5
+        ? Math.round(abs).toLocaleString('en-US')
+        : fixed(abs, (scaled) => (scaled >= 100 ? 0 : digits))
+  const zero = /^[0.]+$/.test(body)
+  return `${zero ? '' : value > 0 ? '+' : MINUS}${body}%`
 }
 
+/**
+ * Shares and levels: "12.5%", "<0.1%", "2,400%". Never signed unless negative; a share too small for the
+ * precision is "<0.1%", not "0.0%".
+ */
 export function fmtShare(value: number | null | undefined, digits = 1, fallback = '—'): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return fallback
-  return `${value.toFixed(digits)}%`
+  if (!isNumber(value)) return fallback
+  const abs = Math.abs(value)
+  const sign = value < 0 ? MINUS : ''
+  if (abs >= 999.5) return `${sign}${Math.round(abs).toLocaleString('en-US')}%`
+  const text = abs.toFixed(digits)
+  if (abs > 0 && Number(text) === 0) return `<${(10 ** -digits).toFixed(digits)}%`
+  return `${sign}${text}%`
 }
 
+/** Basis points as a percentage: 250 → "2.5%", 1 → "0.01%". */
+export function fmtBps(bps: number | null | undefined, fallback = '—'): string {
+  if (!isNumber(bps)) return fallback
+  return `${Number((bps / 100).toFixed(2))}%`
+}
+
+/** A ratio as a multiple: "0.4×", "3.2×", "450×", ">10,000×". */
+export function fmtMultiple(value: number | null | undefined, fallback = '—'): string {
+  if (!isNumber(value)) return fallback
+  if (value >= 10_000) return '>10,000×'
+  if (value >= 99.95) return `${Math.round(value).toLocaleString('en-US')}×`
+  if (value > 0 && value < 0.05) return '<0.1×'
+  return `${value.toFixed(1)}×`
+}
+
+/** Whole things: holders, trades. "9,876", "12.3K", "4.1M". */
 export function fmtCount(value: number | null | undefined, fallback = '—'): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return fallback
+  if (!isNumber(value)) return fallback
   const abs = Math.abs(value)
-  if (abs >= 1e9) return `${(value / 1e9).toFixed(1)}B`
-  if (abs >= 1e6) return `${(value / 1e6).toFixed(1)}M`
-  if (abs >= 1e4) return `${(value / 1e3).toFixed(1)}K`
-  return Math.round(value).toLocaleString('en-US')
+  const sign = value < 0 ? MINUS : ''
+  if (abs >= 9_999.5) return `${sign}${withUnit(abs, () => 1)}`
+  return `${sign}${Math.round(abs).toLocaleString('en-US')}`
 }
 
+/** Token amounts: "1,234.56", "12.3K", "4.20M", "0.00123", "0.0₆12" (never "1.2e-7"). */
 export function fmtAmount(value: number | null | undefined, fallback = '—'): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return fallback
+  if (!isNumber(value)) return fallback
   const abs = Math.abs(value)
-  if (abs >= 1e9) return `${(value / 1e9).toFixed(2)}B`
-  if (abs >= 1e6) return `${(value / 1e6).toFixed(2)}M`
-  if (abs >= 1e4) return `${(value / 1e3).toFixed(1)}K`
-  if (abs >= 1) return value.toLocaleString('en-US', { maximumFractionDigits: 2 })
+  const sign = value < 0 ? MINUS : ''
   if (abs === 0) return '0'
-  return value.toPrecision(3)
+  if (abs >= 999.5e12) return `${sign}>999T`
+  if (abs >= 9_999.995) return `${sign}${withUnit(abs, (_scaled, suffix) => (suffix === 'K' ? 1 : 2))}`
+  if (abs >= 1) return `${sign}${abs.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+  if (abs >= 0.001) return `${sign}${Number(abs.toPrecision(3))}`
+  return `${sign}${tiny(abs, 3, true).text}`
 }
 
 export function fmtAge(hours: number | null | undefined, fallback = '—'): string {
-  if (hours === null || hours === undefined || !Number.isFinite(hours)) return fallback
+  if (!isNumber(hours)) return fallback
   if (hours < 1) return `${Math.max(1, Math.round(hours * 60))}m`
-  if (hours < 48) return `${Math.round(hours)}h`
-  if (hours < 24 * 60) return `${Math.round(hours / 24)}d`
+  if (hours < 47.5) return `${Math.round(hours)}h`
+  if (hours < 24 * 59.5) return `${Math.round(hours / 24)}d`
   if (hours < 24 * 365 * 2) return `${Math.round(hours / (24 * 30))}mo`
   return `${(hours / (24 * 365)).toFixed(1)}y`
 }

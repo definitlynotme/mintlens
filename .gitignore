@@ -13,6 +13,11 @@ node_modules/
 /SPEC_AND_DESIGN.md
 /SETUP_LOG.md
 /SUBMISSION_DRAFT.md
+/.device-lock/
 
 # Build outputs
 dist/
+
+# Python bytecode caches (they embed absolute paths of the build machine)
+__pycache__/
+*.pyc

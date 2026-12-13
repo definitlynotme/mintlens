@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Pressable, StyleSheet, View, type GestureResponderEvent, type LayoutChangeEvent } from 'react-native'
 import Svg, { Circle, Defs, Line, LinearGradient, Path, Rect, Stop } from 'react-native-svg'
 
@@ -6,6 +6,7 @@ import { Skeleton, Txt } from '@/components/ui'
 import type { ChartRange } from '@/lib/api/contract'
 import { fmtPct, fmtPrice } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
+import { useTicker } from '@/lib/hooks'
 import { changeColor, colors } from '@/lib/theme'
 
 type Candle = [number, number, number, number, number, number]
@@ -64,6 +65,54 @@ export function Sparkline({
   )
 }
 
+/** Each range's span and candle size in seconds, matching the API's OHLCV settings. */
+const RANGE_SECONDS: Record<ChartRange, { span: number; candle: number }> = {
+  '1H': { span: 3_600, candle: 60 },
+  '6H': { span: 21_600, candle: 300 },
+  '1D': { span: 86_400, candle: 900 },
+  '1W': { span: 604_800, candle: 3_600 },
+  '1M': { span: 2_592_000, candle: 14_400 },
+}
+
+/**
+ * What the change next to the price covers, in the words the market figures above the chart use. Kept short: the
+ * readout row also holds the price and the candle count, and must fit a 360 dp screen at a large font size.
+ */
+const RANGE_SCOPE: Record<ChartRange, string> = {
+  '1H': '1h',
+  '6H': '6h',
+  '1D': '24h',
+  '1W': '7d',
+  '1M': '30d',
+}
+
+/**
+ * Keeps the candles that fall inside the selected range, counted back from now (or from the newest
+ * candle, should the phone's clock run behind the data). The source skips intervals without trades,
+ * so a fixed number of candles can reach further back than the range: 96 fifteen-minute candles
+ * with four gaps cover 24¾ hours, not 24.
+ */
+function withinRange(candles: Candle[], range: ChartRange, nowSeconds: number): Candle[] {
+  if (candles.length === 0) return candles
+  const { candle, span } = RANGE_SECONDS[range]
+  const end = Math.max(candles[candles.length - 1][0] + candle, nowSeconds)
+  return candles.filter((c) => c[0] >= end - span)
+}
+
+/** The candles a chart of `range` draws: the priced ones inside the range. */
+function usableCandles(candles: Candle[] | undefined, range: ChartRange, nowSeconds: number): Candle[] {
+  return withinRange(
+    (candles ?? []).filter((c) => Number.isFinite(c[4]) && c[4] > 0),
+    range,
+    nowSeconds,
+  )
+}
+
+/** Whether `candles` can draw a chart of `range`: a line needs two priced candles inside the range. */
+export function canDraw(candles: Candle[] | undefined, range: ChartRange, nowSeconds: number): boolean {
+  return usableCandles(candles, range, nowSeconds).length >= 2
+}
+
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 const pad2 = (n: number) => String(n).padStart(2, '0')
 
@@ -82,6 +131,8 @@ export function PriceChart({
   candles,
   failed = false,
   height = 188,
+  livePrice = null,
+  liveChange24h = null,
   loading,
   onRetry,
   range,
@@ -90,15 +141,24 @@ export function PriceChart({
   /** The request failed (rate limit, offline) — different from a token that simply has no trades yet. */
   failed?: boolean
   height?: number
+  /**
+   * The market's current price and 24h change, as the screen's header shows them. While no candle is picked the
+   * chart shows these (the change on the 1D range only), so one screen never states two prices or two 24h moves.
+   */
+  livePrice?: number | null
+  liveChange24h?: number | null
   loading: boolean
   onRetry?: () => void
   range: ChartRange
 }) {
   const [width, setWidth] = useState(0)
   const [active, setActive] = useState<number | null>(null)
+  // The last detent felt while scrubbing (see `scrub`).
+  const detent = useRef<number | null>(null)
+  const now = useTicker(60_000)
 
   const onLayout = (event: LayoutChangeEvent) => setWidth(Math.round(event.nativeEvent.layout.width))
-  const usable = (candles ?? []).filter((c) => Number.isFinite(c[4]) && c[4] > 0)
+  const usable = usableCandles(candles, range, now / 1000)
   const closes = usable.map((c) => c[4])
   const ready = width > 0 && closes.length >= 2
 
@@ -106,12 +166,22 @@ export function PriceChart({
   const plotHeight = height - volumeHeight
   const geometry = ready ? linePath(closes, width, plotHeight, 12) : null
 
-  const first = closes[0]
+  // The range's change runs from the price as the range opened (the first candle's open) to the
+  // newest close, the same span as the market's own "24h" figure on the 1D range.
+  const firstOpen = usable[0]?.[1]
+  const opening = firstOpen !== undefined && Number.isFinite(firstOpen) && firstOpen > 0 ? firstOpen : closes[0]
   const last = closes[closes.length - 1]
-  const shownIndex = active !== null && active < closes.length ? active : closes.length - 1
+  const scrubbing = active !== null && active < closes.length
+  const shownIndex = scrubbing ? active : closes.length - 1
   const shown = usable[shownIndex]
-  const change = ready && first > 0 ? ((shown[4] - first) / first) * 100 : null
-  const tone = ready ? changeColor(last - first) : colors.textSecondary
+  const candleChange = ready && opening > 0 ? ((shown[4] - opening) / opening) * 100 : null
+  // At rest the header repeats the market's own figures; the candles take over only under the finger.
+  const marketPrice = livePrice !== null && Number.isFinite(livePrice) && livePrice > 0 ? livePrice : null
+  const marketChange = range === '1D' && liveChange24h !== null && Number.isFinite(liveChange24h) ? liveChange24h : null
+  const price = scrubbing ? shown[4] : (marketPrice ?? shown?.[4])
+  const change = scrubbing ? candleChange : (marketChange ?? candleChange)
+  const restingChange = marketChange ?? (ready && opening > 0 ? ((last - opening) / opening) * 100 : null)
+  const tone = ready ? changeColor(restingChange) : colors.textSecondary
   const lineColor = tone === colors.textSecondary ? colors.cyan : tone
   const maxVolume = Math.max(1, ...usable.map((c) => c[5] || 0))
   const barWidth = ready ? Math.max(1, width / usable.length - 1) : 0
@@ -120,10 +190,20 @@ export function PriceChart({
     if (!ready) return
     const x = Math.min(width, Math.max(0, event.nativeEvent.locationX))
     const index = Math.round((x / width) * (closes.length - 1))
-    if (index !== active) {
-      setActive(index)
+    if (index === active) return
+    setActive(index)
+    // About 24 detents across the chart, felt as the finger moves, not a buzz on every one of hundreds of candles.
+    const step = Math.max(1, Math.ceil(closes.length / 24))
+    const next = Math.floor(index / step)
+    if (next !== detent.current) {
+      detent.current = next
       haptic.tap()
     }
+  }
+
+  function release() {
+    detent.current = null
+    setActive(null)
   }
 
   return (
@@ -132,15 +212,18 @@ export function PriceChart({
         {ready ? (
           <>
             <Txt style={styles.readoutPrice} variant="number">
-              {fmtPrice(shown[4])}
+              {fmtPrice(price)}
             </Txt>
+            {/* The change across exactly the selected range, labelled with that range. */}
             <Txt color={changeColor(change)} variant="smallStrong">
-              {fmtPct(change, 2)}
+              {/* The market's figure in the header's own format, so the two read identically. */}
+              {fmtPct(change, !scrubbing && marketChange !== null ? 1 : 2)}
+            </Txt>
+            <Txt numberOfLines={1} style={styles.readoutScope} variant="caption">
+              {scrubbing ? 'from start' : RANGE_SCOPE[range]}
             </Txt>
             <View style={{ flex: 1 }} />
-            <Txt variant="caption">
-              {active !== null ? formatTime(shown[0], range) : `${range} · ${usable.length} candles`}
-            </Txt>
+            <Txt variant="caption">{scrubbing ? formatTime(shown[0], range) : `${usable.length} candles`}</Txt>
           </>
         ) : (
           <Txt variant="caption">
@@ -158,8 +241,8 @@ export function PriceChart({
         onMoveShouldSetResponder={() => ready}
         onResponderGrant={scrub}
         onResponderMove={scrub}
-        onResponderRelease={() => setActive(null)}
-        onResponderTerminate={() => setActive(null)}
+        onResponderRelease={release}
+        onResponderTerminate={release}
         onResponderTerminationRequest={() => false}
         onStartShouldSetResponder={() => ready}
         style={{ height }}
@@ -195,7 +278,7 @@ export function PriceChart({
               strokeLinejoin="round"
               strokeWidth={2.2}
             />
-            {active !== null ? (
+            {scrubbing ? (
               <Line
                 stroke={colors.borderStrong}
                 strokeDasharray="4 4"
@@ -253,6 +336,7 @@ export function ShareBar({ height = 10, parts }: { height?: number; parts: { col
 const styles = StyleSheet.create({
   readout: { flexDirection: 'row', alignItems: 'baseline', gap: 8, minHeight: 28, marginBottom: 6 },
   readoutPrice: { fontSize: 19, lineHeight: 25 },
+  readoutScope: { flexShrink: 1 },
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   extremes: { flexDirection: 'row', justifyContent: 'space-between', marginTop: 6 },
   bar: { flexDirection: 'row', borderRadius: 999, overflow: 'hidden', backgroundColor: colors.cardAlt, gap: 2 },

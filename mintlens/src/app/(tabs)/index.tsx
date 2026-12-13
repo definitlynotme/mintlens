@@ -4,20 +4,21 @@ import * as Clipboard from 'expo-clipboard'
 import { Image } from 'expo-image'
 import { LinearGradient } from 'expo-linear-gradient'
 import { useLocalSearchParams, useRouter } from 'expo-router'
-import { useState } from 'react'
+import { useEffect, useRef, useState, type ComponentRef } from 'react'
 import { ActivityIndicator, Keyboard, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native'
 
 import { AttributionLine } from '@/components/attribution'
 import { ScanRow, SearchRow } from '@/components/rows'
 import { Screen } from '@/components/screen'
 import { Card, Chip, Divider, Notice, SectionHeader, Txt, type IconName } from '@/components/ui'
+import { AccuracyCard } from '@/features/track-record/accuracy-card'
 import { WalletChip } from '@/features/wallet/ui/wallet-chip'
 import { useHealth, useSearch } from '@/lib/api/hooks'
 import { QUICK_PICKS } from '@/lib/config'
-import { extractFromText } from '@/lib/extract'
+import { destinationFor, extractFromText, hrefFor, type Destination } from '@/lib/extract'
 import { shortAddress } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
-import { useDebounced, useTicker } from '@/lib/hooks'
+import { useDebounced, useScreenFocused, useTicker } from '@/lib/hooks'
 import { useNotify } from '@/lib/notify'
 import { $history, clearHistory, removeScan } from '@/lib/storage'
 import { alpha, colors, font, gradients, radius, space } from '@/lib/theme'
@@ -30,19 +31,20 @@ const HOW_IT_WORKS: readonly { icon: IconName; title: string; body: string }[] =
   },
   { icon: 'qr-code', title: 'Scan a code', body: 'Point the camera at a token QR or a Solana Pay request.' },
   {
-    icon: 'pulse',
-    title: 'Feel the verdict',
-    body: 'A score, the reasons behind it, and a haptic you can read without looking.',
+    icon: 'search',
+    title: 'Paste or search',
+    body: 'Drop a token address or link into the box above, or search by $ticker.',
   },
 ]
 
 export default function LensScreen() {
   const router = useRouter()
   const notify = useNotify()
-  const params = useLocalSearchParams<{ q?: string }>()
+  const params = useLocalSearchParams<{ focus?: string; q?: string }>()
   const history = useStore($history)
   const health = useHealth()
-  const now = useTicker()
+  const focused = useScreenFocused()
+  const now = useTicker(30_000, focused)
   const [text, setText] = useState('')
 
   // A shared cashtag or a search handed over from another screen lands here.
@@ -53,23 +55,49 @@ export default function LensScreen() {
     if (handedOver) setText(handedOver)
   }
 
+  // "Search in MintLens" from a link that led nowhere lands here with an empty box, ready to type in.
+  const input = useRef<ComponentRef<typeof TextInput>>(null)
+  const focusRequest = typeof params.focus === 'string' && params.focus.length > 0 ? params.focus : null
+  const [focusHandled, setFocusHandled] = useState<string | null>(null)
+  if (focusRequest !== focusHandled) {
+    setFocusHandled(focusRequest)
+    if (focusRequest) setText('')
+  }
+  useEffect(() => {
+    if (!focusRequest) return
+    // After the screen transition, or the keyboard comes up under a moving screen.
+    const timer = setTimeout(() => input.current?.focus(), 350)
+    return () => clearTimeout(timer)
+  }, [focusRequest])
+
+  // Pasting, typing, sharing and scanning all decide the same way where an input leads.
   const found = extractFromText(text)
-  const mint = found.mints[0] ?? null
-  const skrName = found.skrNames[0] ?? null
+  const destination = destinationFor(text)
+  const solanaPay = text.trim().startsWith('solana:')
+  const walletTarget = destination?.kind === 'wallet' ? destination.value : null
+  const tokenVia = destination?.kind === 'token' ? (destination.via ?? null) : null
+  const tokenTargets = solanaPay
+    ? destination?.kind === 'token'
+      ? [destination.value]
+      : []
+    : [
+        ...(destination?.kind === 'token' ? [destination.value] : []),
+        ...found.mints.filter((address) => address !== walletTarget && address !== destination?.value),
+      ].slice(0, 3)
   const debounced = useDebounced(text.trim(), 400)
-  const searchTerm = !mint && !skrName ? debounced.replace(/^\$/, '') : ''
+  const settled = destinationFor(debounced)
+  const searchTerm = settled ? (settled.kind === 'search' ? settled.value : '') : debounced.replace(/^\$/, '')
   const search = useSearch(searchTerm)
   const typing = text.trim().length > 0
   const flagged = history.filter((scan) => scan.verdict === 'DANGER').length
 
-  function openToken(address: string) {
+  function open(next: Destination) {
     Keyboard.dismiss()
-    router.push({ pathname: '/token/[mint]', params: { mint: address } })
+    router.push(hrefFor(next))
   }
 
-  function openWallet(address: string) {
-    Keyboard.dismiss()
-    router.push({ pathname: '/wallet/[address]', params: { address } })
+  function openToken(address: string, via: 'pool' | 'account' | null = null) {
+    open(via ? { kind: 'token', value: address, via } : { kind: 'token', value: address })
   }
 
   async function paste() {
@@ -79,18 +107,18 @@ export default function LensScreen() {
       notify.info('Clipboard is empty', 'Copy a token address or a link first.')
       return
     }
-    const pasted = extractFromText(clip)
-    if (pasted.mints.length === 1) {
+    const pasted = destinationFor(clip)
+    if (pasted && pasted.kind !== 'search' && !(pasted.kind === 'token' && pasted.choices)) {
       setText('')
-      openToken(pasted.mints[0])
+      open(pasted)
       return
     }
-    setText(clip.slice(0, 400))
+    // Several addresses to choose from, a $ticker or a CoinGecko page: show it in the box.
+    setText((pasted?.kind === 'search' ? pasted.value : clip).slice(0, 400))
   }
 
   function submit() {
-    if (mint) openToken(mint)
-    else if (skrName) openWallet(skrName)
+    if (destination && destination.kind !== 'search') open(destination)
   }
 
   return (
@@ -124,11 +152,15 @@ export default function LensScreen() {
         <View style={styles.search}>
           <Ionicons color={colors.textMuted} name="search" size={19} />
           <TextInput
+            // The placeholder stays short enough for a 360 dp screen; a screen reader gets the full list.
+            accessibilityLabel="Token address, link or $ticker"
             autoCapitalize="none"
             autoCorrect={false}
+            maxFontSizeMultiplier={1.25}
             onChangeText={setText}
             onSubmitEditing={submit}
-            placeholder="Token address, link or $ticker"
+            placeholder="Address or $ticker"
+            ref={input}
             placeholderTextColor={colors.textMuted}
             returnKeyType="search"
             selectionColor={colors.mint}
@@ -156,33 +188,54 @@ export default function LensScreen() {
 
         {typing ? (
           <View style={{ gap: space.md }}>
-            {found.mints.slice(0, 3).map((address, index) => (
+            {tokenTargets.map((address, index) => {
+              const via = index === 0 ? tokenVia : null
+              return (
+                <Card
+                  key={address}
+                  onPress={() => openToken(address, via)}
+                  style={styles.actionCard}
+                  tone={index === 0 ? colors.mint : undefined}
+                >
+                  <View style={[styles.actionIcon, { backgroundColor: alpha(colors.mint, 0.15) }]}>
+                    <Ionicons color={colors.mint} name={via === 'pool' ? 'git-network' : 'scan'} size={20} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Txt variant="bodyStrong">
+                      {via === 'pool'
+                        ? 'X-Ray the token in this pool'
+                        : via === 'account'
+                          ? 'X-Ray this address'
+                          : 'X-Ray this token'}
+                    </Txt>
+                    <Txt numberOfLines={1} variant="mono">
+                      {shortAddress(address, 10)}
+                    </Txt>
+                  </View>
+                  <Ionicons color={colors.mint} name="arrow-forward" size={20} />
+                </Card>
+              )
+            })}
+            {walletTarget ? (
               <Card
-                key={address}
-                onPress={() => openToken(address)}
+                onPress={() => open({ kind: 'wallet', value: walletTarget })}
                 style={styles.actionCard}
-                tone={index === 0 ? colors.mint : undefined}
+                tone={colors.violet}
               >
-                <View style={[styles.actionIcon, { backgroundColor: alpha(colors.mint, 0.15) }]}>
-                  <Ionicons color={colors.mint} name="scan" size={20} />
-                </View>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Txt variant="bodyStrong">X-Ray this token</Txt>
-                  <Txt numberOfLines={1} variant="mono">
-                    {shortAddress(address, 10)}
-                  </Txt>
-                </View>
-                <Ionicons color={colors.mint} name="arrow-forward" size={20} />
-              </Card>
-            ))}
-            {skrName ? (
-              <Card onPress={() => openWallet(skrName)} style={styles.actionCard} tone={colors.violet}>
                 <View style={[styles.actionIcon, { backgroundColor: alpha(colors.violet, 0.15) }]}>
                   <Ionicons color={colors.violet} name="wallet" size={20} />
                 </View>
                 <View style={{ flex: 1, minWidth: 0 }}>
-                  <Txt variant="bodyStrong">Audit {skrName}</Txt>
-                  <Txt variant="caption">Resolve the .skr name and check what that wallet holds</Txt>
+                  <Txt numberOfLines={1} variant="bodyStrong">
+                    Audit {walletTarget.endsWith('.skr') ? walletTarget : 'this wallet'}
+                  </Txt>
+                  <Txt numberOfLines={1} variant={walletTarget.endsWith('.skr') ? 'caption' : 'mono'}>
+                    {walletTarget.endsWith('.skr')
+                      ? 'Resolve the .skr name and check what that wallet holds'
+                      : solanaPay
+                        ? `Payment request to ${shortAddress(walletTarget, 6)}`
+                        : shortAddress(walletTarget, 10)}
+                  </Txt>
                 </View>
                 <Ionicons color={colors.violet} name="arrow-forward" size={20} />
               </Card>
@@ -203,9 +256,14 @@ export default function LensScreen() {
                 ) : search.isFetching ? (
                   <Txt variant="small">Searching Solana pools…</Txt>
                 ) : search.isError ? (
-                  <Txt color={colors.caution} variant="small">
-                    Search is unavailable right now. Paste the token address instead.
-                  </Txt>
+                  // A failed search is not "no results": say so, and offer the retry.
+                  <Notice
+                    actionLabel="Try again"
+                    icon="cloud-offline"
+                    message="Search did not answer this time. Try again, or paste the token address."
+                    onAction={() => void search.refetch()}
+                    tone={colors.caution}
+                  />
                 ) : (
                   <Txt variant="small">No Solana token matches. Paste the token address for an exact X-Ray.</Txt>
                 )}
@@ -260,6 +318,8 @@ export default function LensScreen() {
                 ))}
               </View>
             </View>
+
+            <AccuracyCard now={now} />
 
             {history.length > 0 ? (
               <Card>

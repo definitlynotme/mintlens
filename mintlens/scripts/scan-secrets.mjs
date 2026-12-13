@@ -11,6 +11,7 @@
 //      signing file) are read and searched for verbatim. Matches are reported by name, never printed.
 //   3. Places: the folders of the machine that runs the scan (home and project). Compilers copy
 //      source paths into native libraries, and with them the account name of whoever built the APK.
+import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'

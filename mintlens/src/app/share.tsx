@@ -2,12 +2,26 @@ import Ionicons from '@expo/vector-icons/Ionicons'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useEffect, useRef } from 'react'
 import { ScrollView, StyleSheet, View } from 'react-native'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { Screen, ScreenHeader } from '@/components/screen'
-import { Button, Card, StateView, Txt } from '@/components/ui'
-import { destinationFor, extractFromText } from '@/lib/extract'
+import { Button, Card, StateView, Txt, type IconName } from '@/components/ui'
+import { decodeSharedText, destinationFor, hrefFor, type Destination } from '@/lib/extract'
 import { shortAddress } from '@/lib/format'
 import { alpha, colors, space } from '@/lib/theme'
+
+const first = (value: string | string[] | undefined) => (Array.isArray(value) ? value[0] : value) ?? ''
+
+/** What the landing screen says while it hands the shared text over. */
+function handoverOf(destination: Destination): { icon: IconName; message: string; title: string } {
+  if (destination.kind === 'wallet')
+    return { icon: 'wallet', message: 'Opening the wallet audit…', title: 'Wallet found' }
+  if (destination.kind === 'search')
+    return { icon: 'search', message: `Searching for “${destination.value}”…`, title: 'Searching MintLens' }
+  if (destination.via === 'pool')
+    return { icon: 'git-network', message: 'Finding the token this pool trades…', title: 'Pool link found' }
+  return { icon: 'scan', message: 'Opening the verdict…', title: 'Token found' }
+}
 
 /**
  * Landing screen for Android's share sheet and text-selection menu
@@ -15,30 +29,34 @@ import { alpha, colors, space } from '@/lib/theme'
  */
 export default function ShareScreen() {
   const router = useRouter()
-  const params = useLocalSearchParams<{ text?: string }>()
-  const text = (Array.isArray(params.text) ? params.text[0] : params.text) ?? ''
-  const found = extractFromText(text)
+  const insets = useSafeAreaInsets()
+  const params = useLocalSearchParams<{ text?: string; text64?: string }>()
+  // The share intent sends base64url (`text64`) so "&" and "#" survive; `text` still works for plain links.
+  const encoded = first(params.text64)
+  const text = (encoded ? decodeSharedText(encoded) : null) ?? first(params.text)
   const destination = destinationFor(text)
-  const ambiguous = found.mints.length > 1 && !found.hinted
+  const choices = destination?.kind === 'token' ? destination.choices : undefined
   const forwarded = useRef<string | null>(null)
 
   useEffect(() => {
-    if (!destination || ambiguous || forwarded.current === text) return
+    if (!destination || choices || forwarded.current === text) return
     forwarded.current = text
-    if (destination.kind === 'token') router.replace({ pathname: '/token/[mint]', params: { mint: destination.value } })
-    else if (destination.kind === 'wallet')
-      router.replace({ pathname: '/wallet/[address]', params: { address: destination.value } })
-    else router.replace({ pathname: '/', params: { q: destination.value } })
-  }, [ambiguous, destination, router, text])
+    router.replace(hrefFor(destination))
+  }, [choices, destination, router, text])
+
+  const handover = destination && !choices ? handoverOf(destination) : null
 
   return (
     <Screen>
-      <ScreenHeader onBack={() => router.replace('/')} title="Shared to MintLens" />
-      <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
-        {ambiguous ? (
+      <ScreenHeader onBack={() => router.dismissTo('/')} title="Shared to MintLens" />
+      <ScrollView
+        contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + space.xxl }]}
+        showsVerticalScrollIndicator={false}
+      >
+        {choices ? (
           <>
-            <Txt variant="body">This text mentions {found.mints.length} addresses. Which one do you want to X-Ray?</Txt>
-            {found.mints.slice(0, 6).map((mint) => (
+            <Txt variant="body">This text mentions {choices.length} addresses. Which one do you want to X-Ray?</Txt>
+            {choices.map((mint) => (
               <Card
                 key={mint}
                 onPress={() => router.replace({ pathname: '/token/[mint]', params: { mint } })}
@@ -54,8 +72,8 @@ export default function ShareScreen() {
               </Card>
             ))}
           </>
-        ) : destination ? (
-          <StateView icon="scan" message="Opening the verdict…" title="Token found" tone={colors.mint} />
+        ) : handover ? (
+          <StateView icon={handover.icon} message={handover.message} title={handover.title} tone={colors.mint} />
         ) : (
           <>
             <StateView
@@ -71,7 +89,17 @@ export default function ShareScreen() {
                 </Txt>
               </Card>
             ) : null}
-            <Button full icon="search" label="Search in MintLens" onPress={() => router.replace('/')} size="lg" />
+            <Button
+              full
+              icon="search"
+              label="Search in MintLens"
+              // The search box opens with what was shared, ready to edit. dismissTo returns to a Lens that is
+              // already open (a warm start) instead of stacking a second one; on a cold start it replaces.
+              onPress={() =>
+                router.dismissTo(text.trim() ? { pathname: '/', params: { q: text.trim().slice(0, 120) } } : '/')
+              }
+              size="lg"
+            />
           </>
         )}
       </ScrollView>
@@ -80,7 +108,7 @@ export default function ShareScreen() {
 }
 
 const styles = StyleSheet.create({
-  content: { paddingHorizontal: space.lg, paddingBottom: space.xxl, gap: space.md },
+  content: { paddingHorizontal: space.lg, gap: space.md },
   option: { flexDirection: 'row', alignItems: 'center', gap: space.md },
   optionIcon: {
     width: 36,

@@ -1,17 +1,43 @@
 import { useStore } from '@nanostores/react'
 import { getBase64Decoder, getBase64Encoder } from '@solana/kit'
 import { useMobileWallet, type SignInPayload } from '@wallet-ui/react-native-kit'
+import { useEffect, useMemo, useRef } from 'react'
 
+import { useAppCluster } from '@/features/cluster/data-access/cluster-provider'
+import {
+  $connectPath,
+  $seekerConnectFailure,
+  leaveSeekerConnect,
+  seekerWallet,
+  useSeekerConnect,
+  type ConnectPath,
+} from '@/features/wallet/data-access/seeker-connect'
 import { buildSiwsMessage } from '@/features/wallet/util/siws-message'
-import { api } from '@/lib/api/client'
-import { isUserCancel, isWalletMissing } from '@/lib/errors'
+import { guardWallet } from '@/features/wallet/util/wallet-requests'
+import { api, ApiError } from '@/lib/api/client'
+import { isUserCancel, isWalletStop } from '@/lib/errors'
 import { useTicker } from '@/lib/hooks'
-import { registerWatchdogTask, startAlertCursor } from '@/lib/notifications'
-import { $sessions, dropSession, saveSession } from '@/lib/storage'
+import { registerWatchdogTask, startAlertCursor, unregisterWatchdogTask } from '@/lib/notifications'
+import { $alertWallet, $sessions, dropSession, saveSession } from '@/lib/storage'
 
 export type MobileWallet = ReturnType<typeof useMobileWallet>
+type SignInOutput = Awaited<ReturnType<MobileWallet['signIn']>>
 
 const SIGNATURE_BYTES = 64
+
+/** How long to wait for the render that hands over the wallet functions of a new authorization. */
+const FRESH_WALLET_WAIT_MS = 2_000
+
+/**
+ * The network the wallet authorization was last checked against, shared by every mounted session hook so that one
+ * network switch clears the authorization once.
+ */
+let authorizedCluster: string | null = null
+
+/** The wallet answered with an account, a signature and the message it signed. */
+function hasSignInResult(output: SignInOutput): boolean {
+  return Boolean(output.account?.address && output.signature?.length && output.signedMessage?.length)
+}
 
 /** Reads bytes that hold base64 or base64url text. Returns null when they hold something else. */
 function fromBase64Text(value: Uint8Array): Uint8Array | null {
@@ -70,14 +96,70 @@ function isLive(record: { expiresAt: string }, at: number): boolean {
  * email, no account.
  */
 export function useWalletSession() {
-  const wallet = useMobileWallet()
+  const kit = useMobileWallet()
+  const { cluster } = useAppCluster()
+  // Requests go through the path the wallet was connected with; with nothing connected, through Seeker Connect on a
+  // certified Seeker (or with the developer switch), otherwise through Mobile Wallet Adapter.
+  const seeker = useSeekerConnect(cluster.id)
+  // Every wallet round trip in the app goes through these objects: MintLens is kept running while the wallet is open.
+  const mwaWallet = useMemo(() => guardWallet(kit), [kit])
+  const seekerPathWallet = useMemo(() => guardWallet(seekerWallet(kit, seeker.accounts)), [kit, seeker.accounts])
+  const wallet = seeker.active ? seekerPathWallet : mwaWallet
+  const latest = useRef(wallet)
+  useEffect(() => {
+    latest.current = wallet
+  }, [wallet])
+
+  // After a network switch, forget the wallet authorization (on the phone only: the wallet is not opened). The next
+  // wallet request then authorizes afresh on the new network. Re-using the old authorization would have the kit send
+  // a reauthorize, which wallets on the older protocol (Phantom among them) answer for the old network.
+  useEffect(() => {
+    if (authorizedCluster === null) authorizedCluster = cluster.id
+    if (authorizedCluster === cluster.id) return
+    authorizedCluster = cluster.id
+    $connectPath.set(null)
+    void kit.disconnect().catch(() => undefined)
+  }, [cluster.id, kit])
+
+  // A Mobile Wallet Adapter authorization (made now, or restored from before this app version recorded the path)
+  // marks the session as a Mobile Wallet Adapter one, so a certified Seeker never moves it onto Seeker Connect.
+  const kitAddress = kit.account?.address ?? null
+  useEffect(() => {
+    if (kitAddress && $connectPath.get() === null) $connectPath.set('mwa')
+  }, [kitAddress])
   const sessions = useStore($sessions)
   const address: string | null = wallet.account?.address ?? null
   const record = address ? sessions[address] : undefined
   const now = useTicker(60_000)
   const token = record && isLive(record, now) ? record.token : null
 
+  /**
+   * The wallet functions from the latest render. Each function carries the authorization of the
+   * render it came from, so one captured before `connect()` would send the wallet a second
+   * authorization request (another approval screen) instead of reusing the one just granted.
+   * A render made after the latest authorization shows the same account list the store holds.
+   */
+  async function freshWallet(): Promise<MobileWallet> {
+    const deadline = Date.now() + FRESH_WALLET_WAIT_MS
+    while (latest.current.accounts !== latest.current.store.$accounts.get() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 16))
+    }
+    return latest.current
+  }
+
   async function signIn(): Promise<{ wallet: string; token: string }> {
+    if (!seeker.active || address) return signInWithWallet()
+    $seekerConnectFailure.set(null)
+    try {
+      return await signInWithWallet()
+    } catch (error) {
+      if (!isUserCancel(error) && !latest.current.account && !(error instanceof ApiError))
+        $seekerConnectFailure.set(error)
+      throw error
+    }
+  }
+
+  async function signInWithWallet(): Promise<{ wallet: string; token: string }> {
     const challenge = await api.authNonce()
     const payload: SignInPayload = {
       domain: challenge.domain,
@@ -90,23 +172,34 @@ export function useWalletSession() {
     }
 
     const base64 = getBase64Decoder()
+    let output: SignInOutput | null = null
     let signer: string
     let signedMessage: Uint8Array
     let signature: Uint8Array
 
     try {
       // One wallet round trip: authorize and sign the SIWS message together.
-      const output = await wallet.signIn(payload)
+      output = await (await freshWallet()).signIn(payload)
+    } catch (error) {
+      // A cancel, a missing or silent wallet, a closed session or a refused authorization goes
+      // straight back to the screen. Every other failure, including error shapes no wallet we know
+      // produces, falls back to signing the same message as bytes: one more wallet prompt is
+      // better than a wallet that can never sign in.
+      if (isWalletStop(error)) throw error
+    }
+
+    if (output && hasSignInResult(output)) {
       const proof = normalizeSignIn(output, challenge.domain)
       signer = output.account.address
       signedMessage = proof.signedMessage
       signature = proof.signature
-    } catch (error) {
-      if (isUserCancel(error) || isWalletMissing(error)) throw error
-      // Wallet without native Sign In With Solana: connect, then sign the same message as bytes.
-      const account = wallet.account ?? (await wallet.connect())
+    } else {
+      // No native sign-in, or an answer without the sign-in result: sign the same message as bytes.
+      // The attempt above may already have authorized MintLens, so start from the latest functions.
+      const current = await freshWallet()
+      const account = current.account ?? (await current.connect())
       const bytes = new TextEncoder().encode(buildSiwsMessage(challenge, account.address))
-      const signed = await wallet.signMessages(bytes)
+      const signed = await (await freshWallet()).signMessages(bytes)
       signer = account.address
       signedMessage = bytes
       signature = signed.length === SIGNATURE_BYTES ? signed : signed.slice(-SIGNATURE_BYTES)
@@ -118,7 +211,7 @@ export function useWalletSession() {
       signature: base64.decode(signature),
     })
     saveSession(session.wallet, { token: session.token, expiresAt: session.expiresAt })
-    startAlertCursor()
+    startAlertCursor(challenge.issuedAt)
     void registerWatchdogTask()
     return { wallet: session.wallet, token: session.token }
   }
@@ -130,11 +223,39 @@ export function useWalletSession() {
 
   function signOut(): void {
     if (address) dropSession(address)
+    // No wallet left to watch: stop the background check. The next sign-in registers it again.
+    if (!$alertWallet.get()) void unregisterWatchdogTask()
+  }
+
+  /**
+   * Connects through one path; without one, through the preferred path. The path then holds for the whole session.
+   * A Seeker Connect failure other than a cancel is kept, so the screen can offer Mobile Wallet Adapter instead.
+   */
+  async function connect(via?: ConnectPath): Promise<NonNullable<MobileWallet['account']>> {
+    const path = via ?? (seeker.preferred ? 'seeker' : 'mwa')
+    $seekerConnectFailure.set(null)
+    if (path === 'seeker') {
+      try {
+        return await seekerPathWallet.connect()
+      } catch (error) {
+        if (!isUserCancel(error)) $seekerConnectFailure.set(error)
+        throw error
+      }
+    }
+    await leaveSeekerConnect()
+    $connectPath.set('mwa')
+    try {
+      return await mwaWallet.connect()
+    } catch (error) {
+      $connectPath.set(null)
+      throw error
+    }
   }
 
   async function disconnect(): Promise<void> {
     signOut()
     await wallet.disconnect()
+    $connectPath.set(null)
   }
 
   return {
@@ -144,7 +265,15 @@ export function useWalletSession() {
     token,
     isConnected: address !== null,
     isSignedIn: token !== null,
-    connect: wallet.connect,
+    /** Which connection path answers wallet requests, for the "Connect with Seeker" button and its fallback. */
+    seekerConnect: {
+      availability: seeker.availability,
+      preferred: seeker.preferred,
+      active: seeker.active,
+      path: seeker.path,
+    },
+    connect,
+    freshWallet,
     signIn,
     ensureToken,
     signOut,

@@ -3,15 +3,17 @@ import * as Linking from 'expo-linking'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useState } from 'react'
 import { Pressable, RefreshControl, ScrollView, StyleSheet, View, type LayoutChangeEvent } from 'react-native'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { Attribution } from '@/components/attribution'
 import { Sparkline } from '@/components/charts'
 import { Screen, ScreenHeader } from '@/components/screen'
+import { isSourceGap, SourceNotice } from '@/components/source-notice'
 import { TokenAvatar } from '@/components/token-avatar'
 import { Card, Divider, Notice, SectionHeader, Skeleton, StatTile, StateView, Tag, Txt } from '@/components/ui'
 import { useRwa } from '@/lib/api/hooks'
 import { describeError } from '@/lib/errors'
-import { fmtPct, fmtPrice, fmtUsd, shortAddress } from '@/lib/format'
+import { fmtPct, fmtPrice, fmtShare, fmtUsd, shortAddress } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
 import { changeColor, colors, space } from '@/lib/theme'
 
@@ -19,6 +21,7 @@ const ASSET_LABEL = { stock: 'Tokenized stock', etf: 'Tokenized ETF', commodity:
 
 export default function RwaRoute() {
   const router = useRouter()
+  const insets = useSafeAreaInsets()
   const params = useLocalSearchParams<{ id: string }>()
   const id = Array.isArray(params.id) ? params.id[0] : params.id
   const rwa = useRwa(id)
@@ -42,7 +45,8 @@ export default function RwaRoute() {
         title={data?.symbol ?? 'Tokenized asset'}
       />
       <ScrollView
-        contentContainerStyle={styles.content}
+        // Keeps the end of the page clear of the system navigation bar.
+        contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + space.xxl }]}
         refreshControl={
           <RefreshControl
             colors={[colors.mint]}
@@ -112,6 +116,8 @@ export default function RwaRoute() {
               ) : (
                 data.solanaTokens.map((token, index) => {
                   const off = token.premiumPct !== null && Math.abs(token.premiumPct) >= 1
+                  // No price, depth or volume at all: no pool trades it yet. Said so, not shown as broken dashes.
+                  const unpriced = token.priceUsd === null && token.liquidityUsd === null && token.volume24hUsd === null
                   return (
                     <View key={token.mint}>
                       {index > 0 ? <Divider /> : null}
@@ -128,18 +134,21 @@ export default function RwaRoute() {
                             {token.issuer ? <Txt variant="caption">{`  by ${token.issuer}`}</Txt> : null}
                           </Txt>
                           <Txt numberOfLines={1} variant="caption">
-                            {shortAddress(token.mint, 5)} · liquidity {fmtUsd(token.liquidityUsd)} · vol{' '}
-                            {fmtUsd(token.volume24hUsd)}
+                            {unpriced
+                              ? `${shortAddress(token.mint, 5)} · no Solana pool found yet`
+                              : `${shortAddress(token.mint, 5)} · liquidity ${fmtUsd(token.liquidityUsd)} · vol ${fmtUsd(token.volume24hUsd)}`}
                           </Txt>
                           {token.premiumPct !== null ? (
                             <Tag
                               color={off ? colors.caution : colors.safe}
                               icon={off ? 'alert' : 'checkmark'}
-                              label={`${token.premiumPct >= 0 ? 'Premium' : 'Discount'} ${Math.abs(token.premiumPct).toFixed(2)}% vs reference`}
+                              // Short enough to fit beside the price at a large font size; the section asks whether
+                              // the on-chain price tracks the real asset, so the reference goes without saying.
+                              label={`${fmtShare(Math.abs(token.premiumPct), 2)} ${token.premiumPct >= 0 ? 'premium' : 'discount'}`}
                             />
                           ) : null}
                         </View>
-                        <Txt variant="number">{fmtPrice(token.priceUsd)}</Txt>
+                        {unpriced ? null : <Txt variant="number">{fmtPrice(token.priceUsd)}</Txt>}
                         <Ionicons color={colors.mint} name="scan" size={18} />
                       </Pressable>
                     </View>
@@ -165,12 +174,27 @@ export default function RwaRoute() {
 
             <Card>
               <SectionHeader hint="Price, spread and ±2% depth per venue" title="Where it trades" />
-              {data.venues === null ? (
-                <Notice
-                  icon="lock-closed"
-                  message="Venue-by-venue spreads and depth unlock when the MintLens API runs on the CoinGecko Analyst plan."
-                  tone={colors.violet}
+              {isSourceGap(data.venuesState) ? (
+                <SourceNotice
+                  locked="Venue-by-venue spreads and depth unlock when the MintLens API runs on the CoinGecko Analyst plan."
+                  none="CoinGecko lists no trading venues for this asset."
+                  state={data.venuesState}
+                  what="The venue list"
                 />
+              ) : data.venues === null ? (
+                data.tier === 'analyst' ? (
+                  <Notice
+                    icon="cloud-offline"
+                    message="CoinGecko did not answer for this section this time. Pull down to refresh."
+                    tone={colors.caution}
+                  />
+                ) : (
+                  <Notice
+                    icon="lock-closed"
+                    message="Venue-by-venue spreads and depth unlock when the MintLens API runs on the CoinGecko Analyst plan."
+                    tone={colors.violet}
+                  />
+                )
               ) : data.venues.length === 0 ? (
                 <Txt variant="small">No venues reported.</Txt>
               ) : (
@@ -189,7 +213,7 @@ export default function RwaRoute() {
                         </Txt>
                         <Txt numberOfLines={1} variant="caption">
                           {venue.pair} · vol {fmtUsd(venue.volumeUsd)}
-                          {venue.spreadPct !== null ? ` · spread ${venue.spreadPct.toFixed(2)}%` : ''}
+                          {venue.spreadPct !== null ? ` · spread ${fmtShare(venue.spreadPct, 2)}` : ''}
                         </Txt>
                         {venue.depthUpUsd !== null || venue.depthDownUsd !== null ? (
                           <Txt variant="caption">

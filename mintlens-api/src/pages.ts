@@ -1,6 +1,7 @@
 import { ATTRIBUTION } from './contract.ts'
+import type { BaselineGroup, BucketStats, CommitStatus, HorizonStats, OutcomeClass, Proportion, RuleHorizon, ScoreFit, TrackReport, VerdictBucket } from './trackrecord.ts'
 
-const UPDATED = 'December 7, 2026'
+const UPDATED = 'December 9, 2026'
 const TERMS_UPDATED = 'December 8, 2026'
 
 function shell(title: string, body: string): string {
@@ -60,9 +61,278 @@ export function landingPage(): string {
 <tr><td><code>/v1/alerts/*</code></td><td>Rug-watch alerts</td></tr>
 <tr><td><code>/v1/swap/*</code></td><td>Risk-guarded swap quotes and transactions</td></tr>
 <tr><td><code>/v1/stamp/*</code></td><td>On-chain verdict stamps</td></tr>
+<tr><td><code>GET /v1/track-record</code></td><td>Track record: how MintLens verdicts held up 24 and 72 hours later (<a href="/track-record">page</a>, raw data per UTC day listed at <code>/v1/track-record/samples</code>, as JSON and CSV; hourly commitments on Solana devnet at <code>/v1/track-record/commitments</code>; the frozen method as hashed at <code>/v1/track-record/method</code>; a compact summary at <code>/v1/track-record/card</code>)</td></tr>
 <tr><td><code>GET /v1/health</code></td><td>Service status and data tier</td></tr>
 </table>
 <p class="muted">MintLens output is information, not financial advice.</p>`,
+  )
+}
+
+/** Everything a token's creator chose (its symbol, its name) is escaped before it goes into a page. */
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string)
+}
+
+function rate(h: HorizonStats, liftNote: string): string {
+  if (h.measured === 0) return '<span class="muted">no outcomes yet</span>'
+  const interval = h.ci95 ? `<br><span class="muted">95% CI ${h.ci95[0]}–${h.ci95[1]}%</span>` : ''
+  const lift = liftNote && h.lift !== null ? `<br><span class="muted">×${h.lift.toFixed(2)} ${liftNote}</span>` : ''
+  return `<strong>${h.collapsedPct}%</strong> (${h.collapsed} of ${h.measured})${interval}${lift}`
+}
+
+function change(h: HorizonStats): string {
+  const value = h.medianPriceChangePct
+  return value === null ? '—' : `${value > 0 ? '+' : ''}${value}%`
+}
+
+/**
+ * One table of groups, closed by its reference row (all sampled tokens, or all of a liquidity band). Each group's
+ * collapse rate carries its lift over the reference; the reference row its own lift over all sampled tokens, if any.
+ */
+function statsTable(rows: BucketStats[], first: string, reference: BucketStats, liftNote: string, referenceLiftNote = '', medians = true): string {
+  const median = (b: BucketStats) => (medians ? `<td>${change(b.h24)} / ${change(b.h72)}</td>` : '')
+  const row = (b: BucketStats, note: string, cls = '') =>
+    `<tr${cls}><td>${escapeHtml(b.label)}${b.incomplete > 0 ? `<br><span class="muted">${b.incomplete} with gaps</span>` : ''}</td><td>${b.n}</td><td>${rate(b.h24, note)}</td><td>${b.h24.pending}</td><td>${rate(b.h72, note)}</td><td>${b.h72.pending}</td>${median(b)}</tr>`
+  return `<div class="scroll"><table>
+<tr><th>${first}</th><th>Tokens</th><th>Collapsed after 24 h</th><th>Pending</th><th>Collapsed after 72 h</th><th>Pending</th>${medians ? '<th>Median price change 24 h / 72 h</th>' : ''}</tr>
+${rows.map((b) => row(b, liftNote)).join('\n')}
+${row(reference, referenceLiftNote, ' class="base"')}
+</table></div>`
+}
+
+function recallTable(report: TrackReport): string {
+  const { h24, h72 } = report.recall
+  const cell = (k: number, pct: number | null, total: number) => (total === 0 ? '<span class="muted">no collapses yet</span>' : `<strong>${pct}%</strong> (${k} of ${total})`)
+  const rows = h24.byVerdict.map((v, i) => `<tr><td>${escapeHtml(v.label)}</td><td>${cell(v.collapsed, v.sharePct, h24.collapsed)}</td><td>${cell(h72.byVerdict[i].collapsed, h72.byVerdict[i].sharePct, h72.collapsed)}</td></tr>`)
+  rows.push(`<tr class="base"><td>High risk or Caution</td><td>${cell(h24.flagged, h24.flaggedPct, h24.collapsed)}</td><td>${cell(h72.flagged, h72.flaggedPct, h72.collapsed)}</td></tr>`)
+  return `<div class="scroll"><table>
+<tr><th>Verdict at first sight</th><th>Of the tokens collapsed after 24 h</th><th>Of the tokens collapsed after 72 h</th></tr>
+${rows.join('\n')}
+</table></div>`
+}
+
+const utc = (at: string) => `${at.slice(0, 16).replace('T', ' ')} UTC`
+
+/** k of n as a percentage with its 95% interval, or a note while there is nothing to count. */
+function share(p: Proportion, empty: string): string {
+  if (p.n === 0 || p.pct === null) return `<span class="muted">${empty}</span>`
+  const interval = p.ci95 ? `<br><span class="muted">95% CI ${p.ci95[0]}–${p.ci95[1]}%</span>` : ''
+  return `<strong>${p.pct}%</strong> (${p.k} of ${p.n})${interval}`
+}
+
+function headlineTable(report: TrackReport): string {
+  const rows = report.headlineRows.flatMap((r) =>
+    ([24, 72] as const).map((h, i) => {
+      const at = h === 24 ? r.h24 : r.h72
+      const group = i === 0 ? `<td rowspan="2">${escapeHtml(r.label)}<br><span class="muted">${r.n} tokens</span></td>` : ''
+      const lift = at.lift === null ? '—' : `×${at.lift.toFixed(2)}`
+      return `<tr${i === 0 && r.key === 'all' ? ' class="base"' : ''}>${group}<td>${h} h</td><td>${share(at.highRisk, 'no outcomes yet')}</td><td>${share(at.others, 'no outcomes yet')}</td><td>${share(at.all, 'no outcomes yet')}</td><td>${lift}</td></tr>`
+    }),
+  )
+  return `<div class="scroll"><table>
+<tr><th>Tokens</th><th>After</th><th>Rated High risk</th><th>Rated Caution or Low risk</th><th>All of them</th><th>High risk lift</th></tr>
+${rows.join('\n')}
+</table></div>`
+}
+
+function ruleCells(h: RuleHorizon): string {
+  if (h.measured === 0) return '<td colspan="3"><span class="muted">no outcomes yet</span></td>'
+  const precision = h.flagged === 0 ? '<span class="muted">flags none</span>' : share(h.precision, '')
+  const lift = h.lift === null ? '—' : `<strong>×${h.lift.toFixed(2)}</strong>${h.liftCi95 ? `<br><span class="muted">range ×${h.liftCi95[0].toFixed(2)}–${h.liftCi95[1].toFixed(2)}</span>` : ''}`
+  return `<td>${precision}</td><td>${share(h.recall, 'no collapses yet')}</td><td>${lift}</td>`
+}
+
+function baselineTable(g: BaselineGroup): string {
+  const base = (p: Proportion) => (p.n === 0 ? 'no outcomes yet' : `${p.pct}% (${p.k} of ${p.n})`)
+  const rows = g.rules.map((r) => {
+    const label = r.key === 'mintlens' ? `<strong>${escapeHtml(r.label)}</strong>` : escapeHtml(r.label)
+    return `<tr><td>${label}</td><td>${r.inputKnown} of ${r.n}</td>${ruleCells(r.h24)}${ruleCells(r.h72)}</tr>`
+  })
+  return `<h3>${escapeHtml(g.label)}: ${g.n} tokens</h3>
+<p class="muted">Base rate: ${base(g.baseRate.h24)} collapsed after 24 h, ${base(g.baseRate.h72)} after 72 h.</p>
+<div class="scroll"><table class="wide">
+<tr><th rowspan="2">Rule</th><th rowspan="2">Input known</th><th colspan="3">After 24 h</th><th colspan="3">After 72 h</th></tr>
+<tr><th>Precision</th><th>Recall</th><th>Lift</th><th>Precision</th><th>Recall</th><th>Lift</th></tr>
+${rows.join('\n')}
+</table></div>`
+}
+
+function baselinesSection(report: TrackReport): string {
+  return `<h2>Against simple rules</h2>
+<p>The verdict next to rules anyone could apply, on the same tokens. Precision: of the tokens a rule flags, the share that collapsed. Recall: of the collapsed tokens, the share it flagged. Lift: precision over the base rate. Where a simple rule does as well as the verdict or better, the table shows it.</p>
+${report.baselines.map(baselineTable).join('\n')}
+<ul class="muted">${report.method.baselines.rules.map((r) => `<li><strong>${escapeHtml(r.label)}</strong>: ${escapeHtml(r.rule)}</li>`).join('')}</ul>
+<p class="muted">${escapeHtml(report.method.baselines.text)} ${escapeHtml(report.method.metrics)}</p>`
+}
+
+function calibrationSection(report: TrackReport): string {
+  const c = report.calibration
+  const fit = (f: ScoreFit, h: number) =>
+    f.n === 0
+      ? `${h} h: no outcomes yet.`
+      : `${h} h, over ${f.n} tokens (${f.collapsed} collapsed): Brier score ${f.brier} against ${f.reference} for the base rate${f.skill !== null ? ` (skill ${f.skill})` : ''}${f.auc !== null ? `, AUC ${f.auc}` : ''}.`
+  const rows = c.buckets.map((b) => `<tr><td>${b.from}–${b.to}</td><td>${b.impliedRiskPct[0]}–${b.impliedRiskPct[1]}%</td><td>${share(b.h24, '—')}</td><td>${share(b.h72, '—')}</td></tr>`)
+  return `<h2>Score calibration</h2>
+<p>The X-Ray score against what happened. Read as a forecast, a score of 80 stands for a 20% chance of collapse; the last two columns show the share that did collapse.</p>
+<div class="scroll"><table>
+<tr><th>Score</th><th>As a forecast</th><th>Collapsed after 24 h</th><th>Collapsed after 72 h</th></tr>
+${rows.join('\n')}
+</table></div>
+<p>${fit(c.h72, 72)} ${fit(c.h24, 24)}</p>
+<p class="muted">${escapeHtml(report.method.calibration.text)}</p>`
+}
+
+function frozenMethodSection(report: TrackReport): string {
+  const m = report.methodCommitment
+  const c = report.method.methodCommitment
+  const tx =
+    m.signature && m.explorerUrl
+      ? `<a href="${escapeHtml(m.explorerUrl)}"><code>${escapeHtml(m.signature.slice(0, 20))}…</code></a><br><span class="muted">${COMMIT_TEXT[m.status]}${m.sentAt ? `, sent ${escapeHtml(utc(m.sentAt))}` : ''}</span>`
+      : report.commitments.enabled
+        ? 'not sent yet: a coming cron run sends it'
+        : 'not sent: commitments are not switched on for this server'
+  const outcomes = m.outcomesAtFreeze === null ? '—' : `${m.outcomesAtFreeze}${m.samplesAtFreeze !== null ? ` (${m.samplesAtFreeze} token${m.samplesAtFreeze === 1 ? '' : 's'} sampled by then)` : ''}`
+  const previous = m.previous.length
+    ? `<p class="muted">Earlier commitments of the method: ${m.previous
+        .map((p) => `${escapeHtml(p.version)} frozen at ${escapeHtml(utc(p.frozenAt))}, <code>${escapeHtml(p.sha256.slice(0, 16))}…</code>${p.explorerUrl ? ` (<a href="${escapeHtml(p.explorerUrl)}">transaction</a>, ${p.outcomes ?? '—'} outcomes by then)` : ' (never sent)'}`)
+        .join('; ')}.</p>`
+    : ''
+  return `<h2>${m.status === 'confirmed' && m.outcomesAtFreeze === 0 ? 'Method frozen before the outcomes' : 'Method commitment'}</h2>
+<div class="scroll"><table>
+<tr><td>Method</td><td>${escapeHtml(m.version)}, frozen at ${escapeHtml(utc(m.frozenAt))}</td></tr>
+<tr><td>SHA-256</td><td><code class="hash">${m.sha256 ? escapeHtml(m.sha256) : '—'}</code><br><a href="${escapeHtml(m.canonical)}">canonical JSON</a></td></tr>
+<tr><td>Devnet transaction</td><td>${tx}</td></tr>
+<tr><td>Outcomes recorded when it was sent</td><td>${outcomes}</td></tr>
+</table></div>
+<p class="muted">${escapeHtml(c.text)} To check it: download the canonical JSON, hash it with SHA-256 and compare with the memo, <code>${escapeHtml(m.memo ?? c.memo)}</code>.</p>
+${previous}
+<p>${escapeHtml(m.noBacktest)}</p>`
+}
+
+function delay(seconds: number | null): string {
+  if (seconds === null) return '—'
+  const s = Math.round(seconds)
+  return Math.abs(s) < 60 ? `${s} s` : `${Math.trunc(s / 60)} min ${Math.abs(s % 60)} s`
+}
+
+const COMMIT_TEXT: Record<CommitStatus, string> = {
+  confirmed: 'confirmed on devnet',
+  sent: 'sent, waiting for confirmation',
+  pending: 'not sent yet',
+  missed: 'missed: not on-chain before the first outcome read',
+  none: 'stored before commitments started',
+}
+
+function commitmentsSection(report: TrackReport): string {
+  const c = report.commitments
+  const m = report.method.commitment
+  const rows = c.latest
+    .map((v) => {
+      const status = v.explorerUrl ? `<a href="${escapeHtml(v.explorerUrl)}">${COMMIT_TEXT[v.status]}</a>` : COMMIT_TEXT[v.status]
+      const hash = v.sha256 ? `<code>${escapeHtml(v.sha256.slice(0, 16))}…</code>` : '—'
+      return `<tr><td>${escapeHtml(v.hour.replace('T', ' '))}:00</td><td>${v.tokens}</td><td>${hash}<br><a href="${escapeHtml(v.canonical)}">canonical JSON</a></td><td>${status}</td></tr>`
+    })
+    .join('\n')
+  const account = c.account
+    ? `<p class="muted">Every commitment is signed and paid by the devnet account <a href="https://explorer.solana.com/address/${escapeHtml(c.account)}?cluster=devnet"><code>${escapeHtml(c.account)}</code></a>, so its transactions can be listed there too.</p>`
+    : '<p class="muted">Commitments are not switched on for this server yet. Until they are, each hour is shown as missed once its first outcome is read.</p>'
+  const counts = c.hours
+    ? `<p>${c.confirmed} of ${c.hours} stored hours committed and confirmed; ${c.sent} waiting for confirmation, ${c.pending} not sent yet, ${c.missed} missed${c.none ? `, ${c.none} stored before commitments started` : ''}.</p>`
+    : '<p class="muted">No hour has ended yet.</p>'
+  return `<h2>Committed on-chain before any outcome</h2>
+<p>${escapeHtml(m.text)}</p>
+${counts}
+${rows ? `<div class="scroll"><table>\n<tr><th>Hour (UTC)</th><th>Tokens</th><th>SHA-256</th><th>Devnet transaction</th></tr>\n${rows}\n</table></div>` : ''}
+${account}
+<p class="muted">To check an hour: download its canonical JSON, hash the file with SHA-256 (for example <code>sha256sum</code>), and compare with the memo of its transaction, <code>${escapeHtml(m.memo)}</code>. The JSON holds only what was known at first sight: ${m.fields.map((f) => `<code>${f}</code>`).join(', ')}. Every hour's commitment: <a href="${escapeHtml(c.index)}">JSON</a>.</p>`
+}
+
+function methodSection(report: TrackReport): string {
+  const m = report.method
+  const s = m.scoring
+  const k = s.critical
+  return `<h2>Method ${escapeHtml(m.version)}, frozen at ${escapeHtml(utc(m.frozenAt))}</h2>
+<p><strong>Universe.</strong> ${escapeHtml(m.universe)}</p>
+<p><strong>Selection.</strong> ${escapeHtml(m.selection)}</p>
+<p><strong>Verdict.</strong> ${escapeHtml(m.verdict)}</p>
+<p><strong>What "collapsed" means.</strong> ${escapeHtml(m.collapse.summary)}</p>
+<ul>${m.collapse.rules.map((rule) => `<li>${escapeHtml(rule)}</li>`).join('')}</ul>
+<p class="muted">${escapeHtml(m.measuredFrom)} ${escapeHtml(m.measurement)} ${escapeHtml(m.classes)}</p>
+<p class="muted">${escapeHtml(m.rates)} ${escapeHtml(m.liquidityBands.text)} ${escapeHtml(m.headline.text)}</p>
+<p><strong>Scoring.</strong> ${escapeHtml(s.score)} High risk: a score under ${s.verdict.highRiskBelowScore}, or any critical flag. Low risk: a score of ${s.verdict.lowRiskFromScore} or more. ${escapeHtml(s.verdict.lowRiskAlsoNeeds)} Unknown: ${escapeHtml(s.verdict.unknownWhen)} ${escapeHtml(s.verdict.scoreShown)}</p>
+<p class="muted">Critical flags: liquidity under $${k.liquidityUnderUsd.toLocaleString('en-US')}; the top 10 holders owning ${k.top10HoldersFromPct.untrusted}% of supply or more on an untrusted token, ${k.top10HoldersFromPct.undetermined}% or more on one that is not established; the price down ${k.priceDropIn1hFromPct}% or more in 1 h; ${k.liquidityRemovedFromPct}% or more of the liquidity removed; ${k.buysWithZeroSellsFrom} buys or more and no sells; under ${k.sellersPerBuyerUnder * 100}% as many sellers as buyers, from ${k.sellersPerBuyerMinBuyers} buyers; a transfer tax of ${k.transferTaxFromPct}% or more. ${escapeHtml(k.text)} ${escapeHtml(s.penalties.text)} ${escapeHtml(s.trust)} The canonical JSON that the method's commitment hashes lists these thresholds and pins the full point table by the SHA-256 of scoring.ts (scoreRisk): <code class="hash">${escapeHtml(s.sourceSha256)}</code>.</p>`
+}
+
+const VERDICT_TEXT: Record<VerdictBucket, string> = { SAFE: 'Low risk', CAUTION: 'Caution', DANGER: 'High risk', UNKNOWN: 'Unknown', NONE: 'No verdict' }
+const OUTCOME_TEXT: Record<OutcomeClass, string> = { pending: 'pending', collapsed: 'collapsed', survived: 'survived', unknown: 'unknown' }
+
+/** The public track record: every sampled token counted, with the method, the commitments and the raw data one click away. */
+export function trackRecordPage(report: TrackReport): string {
+  const since = report.collectionStartedAt ? `${report.collectionStartedAt.slice(0, 16).replace('T', ' ')} UTC` : 'the first cron run'
+  const s = report.sampling
+  const integrity = report.integrity.unreadableDays.length
+    ? `<p><strong>Note:</strong> ${report.integrity.unreadableDays.length} stored day(s) could not be read just now, so ${report.integrity.samplesNotShown} token(s) are missing from the counts below. Reload in a minute.</p>`
+    : ''
+  const recent = report.recent
+    .map(
+      (r) =>
+        `<tr><td>${escapeHtml(r.t0.slice(0, 16).replace('T', ' '))}</td><td>${escapeHtml(r.symbol)}<br><span class="muted">${escapeHtml(r.mint.slice(0, 4))}…${escapeHtml(r.mint.slice(-4))}</span></td><td>${r.sources.map((x) => (x === 'new' ? 'Just launched' : 'Trending')).join(', ')}</td><td>${VERDICT_TEXT[r.verdict]}${r.score !== null ? ` (${r.score})` : ''}</td><td>${OUTCOME_TEXT[r.h24]}</td><td>${OUTCOME_TEXT[r.h72]}</td></tr>`,
+    )
+    .join('\n')
+  const days = report.data.days.length
+    ? `<ul>${report.data.days.map((d) => `<li>${escapeHtml(d.day)}: ${d.samples} tokens · <a href="${escapeHtml(d.json)}">JSON</a> · <a href="${escapeHtml(d.csv)}">CSV</a></li>`).join('')}</ul>`
+    : '<p class="muted">No data yet.</p>'
+  const bands = report.byLiquidity
+    .filter((band) => band.key !== 'unknown' || band.all.n > 0)
+    .map((band) => `<h3>${escapeHtml(band.label)}</h3>\n${statsTable(band.byVerdict, 'Verdict', band.all, 'vs the band', 'vs all sampled', false)}`)
+    .join('\n')
+  const reasons = s.withoutVerdictReasons
+  const delays = s.xrayDelaySec
+  return shell(
+    'Track record',
+    `<style>.scroll { overflow-x: auto; } .scroll table { min-width: 640px; } .scroll table.wide { min-width: 880px; } code.hash { word-break: break-all; } .lead { color: #e6edf7; } h3 { font-size: 16px; margin: 22px 0 4px; color: #e6edf7; } tr.base td { border-top: 2px solid #2a3a55; color: #e6edf7; }</style>
+<h1>Track record</h1>
+<p class="muted">Collecting since ${escapeHtml(since)} · updated ${escapeHtml(report.generatedAt.slice(0, 16).replace('T', ' '))} UTC · method ${escapeHtml(report.method.version)}</p>
+<p>Does a MintLens verdict tell you which Solana tokens are about to collapse? This page checks in public. The MintLens API picks tokens as they first appear on the Radar, scores each one with the same X-Ray the app uses, and looks again 24 and 72 hours later. Every picked token is counted, including those without a verdict; nothing is removed afterwards.${report.commitments.enabled ? " Each hour's verdicts are committed on Solana devnet before any outcome is read." : ''}</p>
+${report.headline ? `<p class="lead"><strong>${escapeHtml(report.headline)}</strong></p>` : '<p class="lead">No outcomes yet. The first 24-hour results arrive about a day after collection started, the 72-hour ones three days after.</p>'}
+${integrity}
+<h2>High risk against the rest</h2>
+${headlineTable(report)}
+<p class="muted">${escapeHtml(report.method.headline.text)}</p>
+${frozenMethodSection(report)}
+<h2>By MintLens verdict</h2>
+${statsTable(report.byVerdict, 'Verdict', report.overall, 'vs all sampled')}
+<p class="muted">Collapse rates are out of the tokens measured so far; the last row is the base rate. A scan with gaps is never rated Low risk.</p>
+${baselinesSection(report)}
+<h2>Which verdicts the collapsed tokens had</h2>
+<p>Of the tokens counted as collapsed, the share each verdict had been given at first sight.</p>
+${recallTable(report)}
+${calibrationSection(report)}
+<h2>By liquidity at first sight</h2>
+<p>Small pools collapse more often whatever their verdict, so the verdicts are also compared within each band of the pool liquidity the Radar card showed at first sight. Each band's last row is its own base rate.</p>
+${bands}
+<h2>By the Radar's quick check</h2>
+${statsTable(report.byQuickRisk, 'Quick check', report.overall, 'vs all sampled')}
+<h2>By Radar list</h2>
+${statsTable(report.bySource, 'List', report.overall, 'vs all sampled')}
+<p class="muted">${escapeHtml(s.note)}</p>
+${commitmentsSection(report)}
+${methodSection(report)}
+<h2>How tokens were picked</h2>
+<table>
+<tr><th>Count</th><th>Trending</th><th>Just launched</th></tr>
+<tr><td>Seen for the first time</td><td>${s.firstSeen.trending}</td><td>${s.firstSeen.new}</td></tr>
+<tr><td>Picked</td><td>${s.picked.trending}</td><td>${s.picked.new}</td></tr>
+<tr><td>Not picked (never picked later)</td><td>${s.notPicked.trending}</td><td>${s.notPicked.new}</td></tr>
+</table>
+<p class="muted">${s.sampled} tokens sampled: ${s.withVerdict} with a verdict, ${s.withoutVerdict} without (${reasons.notFound} unknown to CoinGecko, ${reasons.scansFailed} with every scan failed, ${reasons.noBudget} with no request budget left); ${s.awaitingScan} waiting for their scan. X-Ray delay after first sight: median ${delay(delays.median)}, 90th percentile ${delay(delays.p90)}, longest ${delay(delays.max)}, over ${delays.n} verdicts. ${s.radarReads} Radar reads${s.failedRadarReads ? `, ${s.failedRadarReads} failed` : ''}.</p>
+<h2>Latest tokens</h2>
+${recent ? `<div class="scroll"><table>\n<tr><th>Verdict at (UTC)</th><th>Token</th><th>List</th><th>Verdict (score)</th><th>24 h</th><th>72 h</th></tr>\n${recent}\n</table></div>` : '<p class="muted">None yet.</p>'}
+<h2>Raw data</h2>
+<p>Every sample with its raw figures, one file per UTC day. The outcome classes are recomputed from the raw figures, so anyone can apply a different definition.</p>
+${days}
+<p class="muted">The list of days as <a href="${report.data.index}">JSON</a>; this summary as <a href="/v1/track-record">JSON</a>.</p>
+<p class="muted">Information, not financial advice. A Low risk verdict does not mean a token is safe.</p>`,
   )
 }
 
@@ -78,6 +348,7 @@ export function privacyPage(): string {
 <li><strong>Token addresses you scan.</strong> Sent to the MintLens API so it can fetch market data. They are not linked to you.</li>
 <li><strong>Your wallet's public address.</strong> Only if you connect a wallet. It is used to read public balances, to sign you in, and to store your alerts. MintLens never sees or stores private keys or seed phrases; signing always happens inside your wallet app.</li>
 <li><strong>Alerts you create.</strong> Stored on the MintLens API under your public wallet address (token, condition, threshold) and deleted when you delete the alert.</li>
+<li><strong>Seeker badge.</strong> After you sign in, MintLens keeps your wallet's Seeker Genesis Token mint and .skr name on its server for up to 24 hours, and only if the wallet holds one, so the Seeker badge loads quickly. These are public on-chain facts; nothing else is kept for the badge.</li>
 <li><strong>Addresses you audit.</strong> When you audit a wallet, its public address is sent to the MintLens API to look up public on-chain balances.</li>
 <li><strong>Technical logs.</strong> Our hosting provider may keep short-lived request logs (such as IP address and timestamp) for security and abuse prevention.</li>
 </ul>

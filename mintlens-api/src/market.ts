@@ -29,12 +29,23 @@ export function parseDuration(value: string | null): RadarDuration {
   return value === '5m' || value === '1h' || value === '6h' || value === '24h' ? value : '1h'
 }
 
-function cardsOf(result: UpstreamResult<Json>, limit: number): PoolCard[] {
+/** The Radar's cards for one pool list: one card per token, deepest pool kept, upstream order. */
+export function cardsOf(result: UpstreamResult<Json>, limit: number): PoolCard[] {
   if (!result.ok) return []
   const cards = parsePools(result.data)
     .map(toPoolCard)
     .filter((c): c is PoolCard => c !== null)
   return dedupeByToken(cards).slice(0, limit)
+}
+
+/** The Radar's "Trending" list. The track record asks the same way, so both share one cached answer. */
+export function loadTrendingPools(ctx: Ctx, duration: RadarDuration): Promise<UpstreamResult<Json>> {
+  return ctx.cg.get<Json>(`${NET}/trending_pools`, { ttl: 60, query: { include: INCLUDE, duration, page: 1 } })
+}
+
+/** The Radar's "Just launched" list, shared with the track record the same way. */
+export function loadNewPools(ctx: Ctx): Promise<UpstreamResult<Json>> {
+  return ctx.cg.get<Json>(`${NET}/new_pools`, { ttl: 30, query: { include: INCLUDE, page: 1 } })
 }
 
 function downsample(points: unknown, target: number): number[] {
@@ -114,14 +125,16 @@ export async function buildRadar(ctx: Ctx, duration: RadarDuration): Promise<Rad
   const { cg } = ctx
   const optional = (work: Promise<UpstreamResult<Json>>) => withDeadline(work, ctx.sourceTimeoutMs, FAILED)
   const [trendingRes, freshRes, vettedRes, stocksRes, skr] = await Promise.all([
-    cg.get<Json>(`${NET}/trending_pools`, { ttl: 60, query: { include: INCLUDE, duration, page: 1 } }),
-    optional(cg.get<Json>(`${NET}/new_pools`, { ttl: 30, query: { include: INCLUDE, page: 1 } })),
+    loadTrendingPools(ctx, duration),
+    optional(loadNewPools(ctx)),
     optional(
       cg.get<Json>('/onchain/pools/megafilter', {
         ttl: 120,
         analystOnly: true,
         // CoinGecko's `no_honeypot` check is not run on Solana: asking for it returns nothing at all.
-        query: { networks: 'solana', include: INCLUDE, sort: 'h6_trending', checks: 'good_gt_score,on_coingecko,has_social', reserve_in_usd_min: 50_000, page: 1 },
+        // A pool's reserve counts both sides, so $200K is about $100K on the token's own side: the line under which
+        // the X-Ray holds back "low risk" for modest liquidity. A vetted pick should not open on a Caution for that.
+        query: { networks: 'solana', include: INCLUDE, sort: 'h6_trending', checks: 'good_gt_score,on_coingecko,has_social', reserve_in_usd_min: 200_000, page: 1 },
       }),
     ),
     optional(loadRwaMarkets(ctx)),
@@ -359,11 +372,32 @@ async function addressSearch(ctx: Ctx, query: string, pools: PoolView[]): Promis
   return { query, hits: [pasted], attribution: ATTRIBUTION }
 }
 
+/**
+ * A ticker as people type it and as copycats decorate it: no cashtag `$`, punctuation or spaces, any case. Letters
+ * and digits of every script are kept, and a symbol made only of other characters (emoji) is compared as it is.
+ */
+export function tickerKey(text: string): string {
+  const lower = text.trim().toLowerCase()
+  return lower.replace(/[^\p{L}\p{N}]+/gu, '') || lower
+}
+
+/** 2: the ticker or the name is the query; 1: one of them starts with it; 0: the pool only matched loosely. */
+function tickerMatch(hit: SearchHit, needle: string): number {
+  const symbol = tickerKey(hit.symbol)
+  const name = tickerKey(hit.name)
+  if (symbol === needle || name === needle) return 2
+  return symbol.startsWith(needle) || name.startsWith(needle) ? 1 : 0
+}
+
 export async function buildSearch(ctx: Ctx, rawQuery: string): Promise<SearchResponse> {
   const query = rawQuery.trim().slice(0, 80)
   if (query.length < 2) throw new HttpError(400, 'Search needs at least 2 characters', 'bad_query')
 
-  const res = await ctx.cg.get<Json>('/onchain/search/pools', { ttl: 60, query: { query, network: 'solana', include: INCLUDE, page: 1 } })
+  // The cashtag is not searched for: GeckoTerminal can take close to a minute on "$BONK" while "BONK" answers at
+  // once, and the bare ticker still finds tokens whose symbol itself starts with "$" ("$WIF").
+  const bare = query.replace(/^\$+/, '').trim()
+  const upstreamQuery = bare.length >= 2 ? bare : query
+  const res = await ctx.cg.get<Json>('/onchain/search/pools', { ttl: 60, query: { query: upstreamQuery, network: 'solana', include: INCLUDE, page: 1 } })
   // An empty list is an answer; a failed call is not. Say so instead of showing "no results".
   if (!res.ok && res.state === 'rate_limited') throw new HttpError(503, 'CoinGecko rate limit reached. Try again in a minute.', 'rate_limited')
   if (!res.ok && res.state === 'unavailable') throw new HttpError(503, 'Search is temporarily unavailable. Try again shortly.', 'upstream_unavailable')
@@ -385,19 +419,23 @@ export async function buildSearch(ctx: Ctx, rawQuery: string): Promise<SearchRes
       best.set(hit.mint, { hit, weight })
     }
   }
-  const needle = query.toLowerCase()
+  const needle = tickerKey(query)
   for (const pool of pools) {
     consider(pool, false)
     // "SOL", "USDC" and friends mostly appear as the quote side.
     const q = pool.quote
-    if (q && (q.symbol.toLowerCase() === needle || q.name.toLowerCase() === needle)) consider(pool, true)
+    if (q && (tickerKey(q.symbol) === needle || tickerKey(q.name) === needle)) consider(pool, true)
   }
 
   // Copycats reuse the ticker and often outbid the real token on reported liquidity. A CoinGecko listing
   // is what tells them apart, so listed tokens come first, then the closest ticker match, then volume.
-  const match = (h: SearchHit) => (h.symbol.toLowerCase() === needle ? 2 : h.symbol.toLowerCase().startsWith(needle) || h.name.toLowerCase().startsWith(needle) ? 1 : 0)
+  // Tickers are compared bare, so "$WIF" (dogwifhat) is as exact a match for "wif" as a copycat's "Wif".
   const hits = order
-    .map((mint) => (best.get(mint) as { hit: SearchHit }).hit)
-    .sort((a, b) => Number(b.verified) - Number(a.verified) || match(b) - match(a) || (b.volume24hUsd ?? 0) - (a.volume24hUsd ?? 0))
+    .map((mint) => {
+      const { hit } = best.get(mint) as { hit: SearchHit }
+      return { hit, match: tickerMatch(hit, needle) }
+    })
+    .sort((a, b) => Number(b.hit.verified) - Number(a.hit.verified) || b.match - a.match || (b.hit.volume24hUsd ?? 0) - (a.hit.volume24hUsd ?? 0))
+    .map(({ hit }) => hit)
   return { query, hits: hits.slice(0, 20), attribution: ATTRIBUTION }
 }

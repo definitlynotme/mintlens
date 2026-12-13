@@ -40,12 +40,28 @@ export interface Env {
   SOURCE_TIMEOUT_MS?: string
   /** Sponsored (relayer-paid) devnet stamps across all wallets per UTC day (default 200). */
   STAMP_GLOBAL_DAILY_CAP?: string
+  /**
+   * `mainnet` sponsors stamps on mainnet, where the relayer pays real SOL; anything else means devnet (the default).
+   * Before setting `mainnet`: the sponsored-stamp caps (12 per wallet, STAMP_GLOBAL_DAILY_CAP overall) are enforced
+   * per isolate only. KV is not transactional, so isolates on other machines can each spend up to the cap at once; a
+   * mainnet relayer first needs a Durable Object counter. On devnet the overshoot costs nothing.
+   */
+  STAMP_CLUSTER?: string
+  /** Development only: comma-separated wallets treated as Seeker Genesis Token holders, labelled `test-allowlist`. Leave unset in production. */
+  SGT_TEST_WALLETS?: string
   /** SKR balance that unlocks the higher alert limit (default 100). */
   SKR_PERK_MIN_BALANCE?: string
   /** Android package allowed to present this origin as its wallet identity (default `com.mintlens.app`). */
   ANDROID_PACKAGE?: string
   /** Comma-separated SHA-256 signing-certificate fingerprints of the released APK. Public, not a secret. */
   ANDROID_CERT_SHA256?: string
+  /** `off` stops the track record's sampling; what it already collected is still served. */
+  TRACK_RECORD?: string
+  /**
+   * Subrequests one cron invocation may make (default 50, the Workers Free plan; 1000 on Workers Paid).
+   * The watchdog runs first; the track record spends only what is left.
+   */
+  TRACK_RECORD_SUBREQUESTS?: string
   ALERTS_KV?: KVNamespace
 }
 

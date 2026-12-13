@@ -3,7 +3,7 @@
     "name": "MintLens",
     "slug": "mintlens",
     "description": "Scan any Solana token and get a CoinGecko-powered risk verdict in seconds. Rug-watch alerts, wallet audit and guarded swaps for the long tail.",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "scheme": "mintlens",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
@@ -11,8 +11,16 @@
     "icon": "./assets/images/icon.png",
     "android": {
       "package": "com.mintlens.app",
-      "versionCode": 1,
+      "versionCode": 2,
       "allowBackup": false,
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "data": [{ "scheme": "https", "host": "mintlens-api.mark-wexler.workers.dev", "pathPrefix": "/token/" }],
+          "category": ["BROWSABLE", "DEFAULT"]
+        }
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#070B14",
         "backgroundImage": "./assets/images/android-icon-background.png",
@@ -59,6 +67,7 @@
       [
         "expo-dev-client",
         {
+          "addGeneratedScheme": false,
           "showMenuAtLaunch": false,
           "skipOnboarding": true
         }

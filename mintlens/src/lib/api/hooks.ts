@@ -3,18 +3,24 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { ApiError, api } from './client'
 import type { ChartRange, RadarResponse } from './contract'
 
+/**
+ * Query-level retry, on top of the API client's own resends. A request that got no response was
+ * already sent up to three times by the client, and a timeout already waited out its full deadline,
+ * so neither is repeated here. An upstream 5xx gets one more try. A query therefore makes at most
+ * four requests (a 5xx, then three sends that got no response) and never multiplies into a storm.
+ */
 function retry(failureCount: number, error: unknown): boolean {
-  if (!(error instanceof ApiError) || !error.isTransient) return false
+  if (!(error instanceof ApiError) || !error.isTransient || error.status === 0) return false
   // Hammering a rate-limited source only keeps it rate limited; the screen offers "Try again" instead.
   if (error.code === 'rate_limited' || error.status === 429) return false
-  // Retry flaky transport once or twice; never retry "not found" or validation errors.
-  return failureCount < 2
+  // Never retry "not found" or validation errors.
+  return failureCount < 1
 }
 
 const retryDelay = (attempt: number) => Math.min(1500 * 2 ** attempt, 6000)
 
 export function useHealth() {
-  return useQuery({ queryKey: ['health'], queryFn: ({ signal }) => api.health(signal), staleTime: 60_000, retry: 1 })
+  return useQuery({ queryKey: ['health'], queryFn: ({ signal }) => api.health(signal), staleTime: 60_000, retry })
 }
 
 export function useXRay(mint: string | null | undefined) {
@@ -80,7 +86,7 @@ export function useSearch(query: string) {
     enabled: q.length >= 2,
     staleTime: 60_000,
     placeholderData: keepPreviousData,
-    retry: 1,
+    retry,
   })
 }
 
@@ -95,13 +101,15 @@ export function useWalletAudit(address: string | null | undefined) {
   })
 }
 
-export function useAlerts(token: string | null | undefined) {
+/** `live` is false where the list is not on screen (a hidden tab, a count on the X-Ray): no polling there. */
+export function useAlerts(token: string | null | undefined, live = true) {
   return useQuery({
     queryKey: ['alerts', token],
     queryFn: ({ signal }) => api.alerts(token as string, signal),
     enabled: Boolean(token),
     staleTime: 15_000,
-    refetchInterval: 60_000,
-    retry: 1,
+    refetchInterval: live ? 60_000 : false,
+    retry,
+    retryDelay,
   })
 }

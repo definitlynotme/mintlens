@@ -10,6 +10,13 @@ export interface RiskFacts {
   hasMarket: boolean
   /** The token's DEX liquidity as CoinGecko reports it for the token (`total_reserve_in_usd`). */
   liquidityUsd: number | null
+  /**
+   * Only when `liquidityUsd` is missing: the sum of the token's pool reserves, both sides of each pool, from a complete
+   * pool list where every pool reports one. An upper bound: it can prove liquidity is thin, never that it is deep.
+   */
+  liquidityCeilingUsd?: number | null
+  /** The token has pools, but not one of them reports a reserve. */
+  noPoolReserves?: boolean
   fdvUsd: number | null
   oldestPoolAgeHours: number | null
   /**
@@ -61,6 +68,8 @@ export const TRUST_MIN_AGE_HOURS = 30 * 24
 export const TRUST_MIN_LIQUIDITY_USD = 100_000
 /** Below this much trading history an unlisted token is never called low risk. */
 export const LOW_RISK_MIN_AGE_HOURS = 14 * 24
+/** Under this much liquidity a token is thin; a pool-reserve ceiling below it settles the liquidity check. */
+export const THIN_LIQUIDITY_USD = 25_000
 
 /**
  * `trusted`: the allowances for established projects apply (an issuer's mint or freeze authority is
@@ -83,6 +92,8 @@ interface Draft extends RiskCheck {
   /** Short clause used to build the one-line summary. */
   clause?: string
   critical?: string
+  /** A warning that still keeps the token from being called low risk. */
+  blocking?: boolean
 }
 
 function pct(value: number, digits = 1): string {
@@ -101,9 +112,11 @@ export function transferTaxPct(ext: Token2022Extension): number | null {
   return match ? Number(match[1]) : null
 }
 
-export function recommendedSlippageBps(liquidityUsd: number | null, extensions: Token2022Extension[] = []): number {
+export function recommendedSlippageBps(liquidityUsd: number | null, extensions: Token2022Extension[] = [], liquidityCeilingUsd: number | null = null): number {
   let bps: number
-  if (liquidityUsd === null) bps = 300
+  // Without the token's own figure, a pool-reserve ceiling can only prove the pool is thin: it raises the
+  // default, never lowers it.
+  if (liquidityUsd === null) bps = liquidityCeilingUsd !== null && liquidityCeilingUsd < 10_000 ? 500 : 300
   else if (liquidityUsd >= 1_000_000) bps = 50
   else if (liquidityUsd >= 250_000) bps = 100
   else if (liquidityUsd >= 50_000) bps = 200
@@ -125,7 +138,8 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
 
   // ── Liquidity ──────────────────────────────────────────────────────────────
   const liq = facts.liquidityUsd
-  if (!facts.hasMarket || (liq !== null && liq <= 0)) {
+  const ceiling = liq === null ? (facts.liquidityCeilingUsd ?? null) : null
+  if (!facts.hasMarket || (liq !== null && liq <= 0) || (ceiling !== null && ceiling <= 0)) {
     add({
       id: 'liquidity',
       label: 'No DEX liquidity',
@@ -136,11 +150,52 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
       clause: 'no tradable liquidity',
       critical: 'No tradable liquidity',
     })
+  } else if (liq === null && ceiling !== null && ceiling < THIN_LIQUIDITY_USD) {
+    // The token's own figure is not out yet (brand-new tokens), but its pools put a ceiling on it: a small enough
+    // ceiling is as damning as the figure itself would be, and says the same thing the Radar card does.
+    const atMost = `at most ${fmtUsd(ceiling)}`
+    const why = `CoinGecko has not published this token's own liquidity figure yet, but its pools hold ${fmtUsd(ceiling)} in total, so it cannot be more.`
+    add(
+      ceiling < 5_000
+        ? {
+            id: 'liquidity',
+            label: `Liquidity ${atMost}`,
+            detail: `${why} Even a small sell collapses the price, and the pool can be emptied in one transaction.`,
+            severity: 'fail',
+            impact: -35,
+            source: 'geckoterminal',
+            clause: `${atMost} of liquidity`,
+            critical: `Liquidity under $5K (${atMost})`,
+          }
+        : {
+            id: 'liquidity',
+            label: `Liquidity ${atMost}`,
+            detail: `${why} Very thin liquidity: expect heavy slippage and a hard exit if sentiment turns.`,
+            severity: 'fail',
+            impact: -25,
+            source: 'geckoterminal',
+            clause: `thin liquidity (${atMost})`,
+          },
+    )
+  } else if (liq === null && ceiling === null && facts.noPoolReserves === true && trust === 'untrusted') {
+    add({
+      id: 'liquidity',
+      label: 'No liquidity figure',
+      detail: 'CoinGecko reports no liquidity for this token or for any of its pools. Treat it as having none until a rescan shows otherwise.',
+      severity: 'fail',
+      impact: -25,
+      source: 'geckoterminal',
+      clause: 'no reported liquidity',
+      critical: 'No reported liquidity on an unlisted token',
+    })
   } else if (liq === null) {
+    // A ceiling can prove liquidity is thin, never that it is deep: above the thin line it decides nothing.
     add({
       id: 'liquidity',
       label: 'Liquidity unknown',
-      detail: 'CoinGecko did not report how much liquidity the token has just now.',
+      detail: ceiling !== null
+        ? `CoinGecko did not report how much liquidity the token has just now. Its pools hold ${fmtUsd(ceiling)} in total, counting both sides.`
+        : 'CoinGecko did not report how much liquidity the token has just now.',
       severity: 'info',
       impact: -3,
       source: 'geckoterminal',
@@ -156,7 +211,7 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
       clause: `only ${fmtUsd(liq)} of liquidity`,
       critical: `Liquidity under $5K (${fmtUsd(liq)})`,
     })
-  } else if (liq < 25_000) {
+  } else if (liq < THIN_LIQUIDITY_USD) {
     add({
       id: 'liquidity',
       label: `Liquidity ${fmtUsd(liq)}`,
@@ -345,7 +400,13 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
   const top10 = facts.top10Pct
   if (top10 !== null) {
     if (top10 >= 95) {
-      add({ id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'Ten wallets hold practically the whole supply: nothing is left to trade.', severity: 'fail', impact: -35, source: 'coingecko', clause: `top-10 wallets holding ${pct(top10)}`, critical: `Top 10 wallets hold ${pct(top10)} of supply` })
+      add(
+        // Tokenized stocks and stablecoins keep their float in issuer, custody and exchange wallets: on an
+        // established token that is a reason for care, not a rug. It still keeps the token out of "low risk".
+        trusted
+          ? { id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'Ten wallets hold almost the whole supply. On an established, listed token these are usually issuer, custody or exchange wallets, but check who they are before you size a position.', severity: 'warn', impact: -18, source: 'coingecko', clause: `top-10 wallets holding ${pct(top10)}`, blocking: true }
+          : { id: 'top10', label: `Top 10 hold ${pct(top10)}`, detail: 'Ten wallets hold practically the whole supply: nothing is left to trade.', severity: 'fail', impact: -35, source: 'coingecko', clause: `top-10 wallets holding ${pct(top10)}`, critical: `Top 10 wallets hold ${pct(top10)} of supply` },
+      )
     } else if (top10 >= 80) {
       add(
         lenient
@@ -402,7 +463,10 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
 
   // ── Price action ───────────────────────────────────────────────────────────
   if (facts.changeH1 !== null && facts.changeH1 <= -30) {
-    add({ id: 'crash_h1', label: `Down ${pct(Math.abs(facts.changeH1), 0)} in 1h`, detail: 'The price is collapsing right now.', severity: 'fail', impact: -10, source: 'geckoterminal', clause: `a ${pct(Math.abs(facts.changeH1), 0)} drop in the last hour` })
+    const drop = pct(Math.abs(facts.changeH1), 0)
+    // From -40% on, the same line the Radar card draws: a collapse in progress is a deal-breaker on its own.
+    const collapse = facts.changeH1 <= -40
+    add({ id: 'crash_h1', label: `Down ${drop} in 1h`, detail: 'The price is collapsing right now.', severity: 'fail', impact: collapse ? -25 : -10, source: 'geckoterminal', clause: `a ${drop} drop in the last hour`, critical: collapse ? `Price down ${drop} in the last hour` : undefined })
   } else if (facts.changeH24 !== null && facts.changeH24 <= -50) {
     add({ id: 'crash_h24', label: `Down ${pct(Math.abs(facts.changeH24), 0)} in 24h`, detail: 'The price lost more than half its value in a day.', severity: 'fail', impact: -12, source: 'geckoterminal', clause: `a ${pct(Math.abs(facts.changeH24), 0)} drop in 24h` })
   } else if (facts.changeH24 !== null && facts.changeH24 <= -25) {
@@ -488,7 +552,7 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
   const withheld: string[] = []
   if (verdict === 'SAFE') {
     for (const check of checks) {
-      const blocking = check.severity === 'fail' || (check.severity === 'warn' && (check.id === 'liquidity' || check.id === 'age'))
+      const blocking = check.blocking === true || check.severity === 'fail' || (check.severity === 'warn' && (check.id === 'liquidity' || check.id === 'age'))
       if (blocking) withheld.push(check.clause ?? check.label.toLowerCase())
     }
     const provenAge = age !== null && age >= LOW_RISK_MIN_AGE_HOURS
@@ -552,14 +616,14 @@ export function scoreRisk(facts: RiskFacts): RiskResult {
     score: verdict === 'UNKNOWN' ? 0 : finalScore,
     headline,
     summary,
-    checks: ordered.map(({ clause: _clause, critical: _critical, ...check }) => check),
+    checks: ordered.map(({ clause: _clause, critical: _critical, blocking: _blocking, ...check }) => check),
     criticalFlags,
     coverage,
     incomplete,
     gaps,
     haptic: verdict === 'SAFE' ? 'safe' : verdict === 'DANGER' ? 'danger' : 'caution',
     requiresOverride: verdict === 'DANGER',
-    recommendedSlippageBps: recommendedSlippageBps(facts.liquidityUsd, facts.extensions),
+    recommendedSlippageBps: recommendedSlippageBps(facts.liquidityUsd, facts.extensions, facts.liquidityCeilingUsd ?? null),
     trusted,
   }
 }

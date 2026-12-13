@@ -111,10 +111,14 @@ export function Button({
       ) : icon ? (
         <Ionicons color={foreground} name={icon} size={size === 'sm' ? 15 : 18} />
       ) : null}
+      {/* On a narrow screen or at a large font size a long label shrinks a little, then ellipsizes; it never pushes
+          the icon out of the button. */}
       <Text
+        adjustsFontSizeToFit
         maxFontSizeMultiplier={1.2}
+        minimumFontScale={0.85}
         numberOfLines={1}
-        style={{ color: foreground, fontFamily: font.semibold, fontSize }}
+        style={{ color: foreground, flexShrink: 1, fontFamily: font.semibold, fontSize }}
       >
         {label}
       </Text>
@@ -128,6 +132,8 @@ export function Button({
       accessibilityRole="button"
       accessibilityState={{ disabled: Boolean(inactive) }}
       disabled={inactive}
+      // Small buttons draw at 36 dp; the slop gives them the 48 dp touch target Android asks for.
+      hitSlop={size === 'sm' ? 6 : undefined}
       onPress={() => {
         haptic.light()
         onPress()
@@ -212,12 +218,15 @@ export function IconButton({
 /* ------------------------------------------------------- chips and tags */
 
 export function Chip({
+  accessibilityLabel,
   icon,
   label,
   onPress,
   selected,
   tone = colors.mint,
 }: {
+  /** What a screen reader says when the visible label leaves out context, e.g. the unit of an amount. */
+  accessibilityLabel?: string
   icon?: IconName
   label: string
   onPress?: () => void
@@ -226,9 +235,12 @@ export function Chip({
 }) {
   return (
     <Pressable
+      accessibilityLabel={accessibilityLabel}
       accessibilityRole="button"
       accessibilityState={{ selected: Boolean(selected) }}
       disabled={!onPress}
+      // 34 dp chips get a 48 dp touch target; only vertically, so neighbours in a row keep their own taps.
+      hitSlop={{ top: 7, bottom: 7 }}
       onPress={() => {
         haptic.tap()
         onPress?.()
@@ -276,6 +288,7 @@ export function Segmented<T extends string>({
           <Pressable
             accessibilityRole="tab"
             accessibilityState={{ selected: active }}
+            hitSlop={{ top: 8, bottom: 8 }}
             key={option.value}
             onPress={() => {
               if (active) return
@@ -316,21 +329,59 @@ export function Divider({ style }: { style?: StyleProp<ViewStyle> }) {
   return <View style={[styles.divider, style]} />
 }
 
-export function StatTile({ label, sub, tone, value }: { label: string; sub?: string; tone?: string; value: string }) {
-  return (
-    <View style={styles.statTile}>
-      <Txt numberOfLines={1} variant="label">
+export function StatTile({
+  label,
+  loading,
+  onPress,
+  sub,
+  tone,
+  value,
+}: {
+  label: string
+  /** Shows a placeholder bar instead of the value while it loads. */
+  loading?: boolean
+  /** Makes the tile a button, e.g. to retry a value that failed to load. */
+  onPress?: () => void
+  sub?: string
+  tone?: string
+  value: string
+}) {
+  // Labels and notes are written to fit a third of a 360 dp screen; at large font sizes they shrink back towards the
+  // default size rather than lose their ends.
+  const body = (
+    <>
+      <Txt adjustsFontSizeToFit minimumFontScale={0.8} numberOfLines={1} variant="label">
         {label}
       </Txt>
-      <Txt adjustsFontSizeToFit color={tone} numberOfLines={1} style={styles.statValue} variant="number">
-        {value}
-      </Txt>
+      {loading ? (
+        <View style={styles.statValueSlot}>
+          <Skeleton height={16} width="70%" />
+        </View>
+      ) : (
+        <Txt adjustsFontSizeToFit color={tone} numberOfLines={1} style={styles.statValue} variant="number">
+          {value}
+        </Txt>
+      )}
       {sub ? (
-        <Txt numberOfLines={1} variant="caption">
+        <Txt adjustsFontSizeToFit minimumFontScale={0.8} numberOfLines={1} variant="caption">
           {sub}
         </Txt>
       ) : null}
-    </View>
+    </>
+  )
+  if (!onPress) return <View style={styles.statTile}>{body}</View>
+  return (
+    <Pressable
+      accessibilityLabel={`${label}: ${sub ?? value}`}
+      accessibilityRole="button"
+      onPress={() => {
+        haptic.tap()
+        onPress()
+      }}
+      style={({ pressed }) => [styles.statTile, pressed && styles.pressed]}
+    >
+      {body}
+    </Pressable>
   )
 }
 
@@ -430,7 +481,8 @@ export function Notice({
         {message}
       </Txt>
       {actionLabel && onAction ? (
-        <Pressable hitSlop={8} onPress={onAction}>
+        // A line of text is about 20 dp tall: the slop takes the touch target to 48 dp.
+        <Pressable accessibilityRole="button" hitSlop={{ top: 14, bottom: 14, left: 10, right: 10 }} onPress={onAction}>
           <Txt color={tone} variant="smallStrong">
             {actionLabel}
           </Txt>
@@ -481,8 +533,11 @@ const styles = StyleSheet.create({
     borderRadius: radius.xs,
     borderWidth: 1,
     alignSelf: 'flex-start',
+    // A long label shortens with an ellipsis instead of running out of its row.
+    flexShrink: 1,
+    maxWidth: '100%',
   },
-  tagLabel: { fontSize: 10.5, fontWeight: '700', letterSpacing: 0.3 },
+  tagLabel: { flexShrink: 1, fontSize: 10.5, fontWeight: '700', letterSpacing: 0.3 },
   segmented: {
     flexDirection: 'row',
     backgroundColor: colors.card,
@@ -509,6 +564,8 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   statValue: { fontSize: 17, lineHeight: 22 },
+  /** Same height as a value line, so a tile does not jump when its value arrives. */
+  statValueSlot: { height: 22, justifyContent: 'center' },
   state: { alignItems: 'center', gap: space.sm, paddingVertical: space.xxl, paddingHorizontal: space.lg },
   stateIcon: {
     width: 56,

@@ -50,6 +50,8 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Types
         run: npm run typecheck
+      - name: Stamp payment and wallet recovery
+        run: node --test scripts/stamp.test.mjs
       - name: Lint
         run: npm run lint:check
       - name: Format

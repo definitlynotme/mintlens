@@ -15,6 +15,8 @@ export interface PoolView {
   address: string
   name: string
   dex: string
+  /** CoinGecko's id for the DEX (`pumpswap`, `pump-fun`, `orca`…), when the pool names one. */
+  dexId?: string | null
   createdAt: string | null
   ageHours: number | null
   reserveUsd: number | null
@@ -65,6 +67,7 @@ export function parsePools(payload: Json | null | undefined, now = Date.now()): 
       address: String(a.address),
       name: String(a.name ?? ''),
       dex: dexes.get(String(dexId)) ?? prettifyDex(dexId),
+      dexId: typeof dexId === 'string' && dexId ? dexId : null,
       createdAt: typeof a.pool_created_at === 'string' ? a.pool_created_at : null,
       ageHours: ageHours(a.pool_created_at, now),
       reserveUsd: num(a.reserve_in_usd),
@@ -141,52 +144,45 @@ export function aggregateFlow(pools: PoolView[], mint: string, window: WindowKey
 }
 
 export function quickRisk(pool: PoolView): { level: QuickRiskLevel; reasons: string[] } {
-  const reasons: string[] = []
+  const found: { text: string; level: 'high' | 'warn' }[] = []
   let level: QuickRiskLevel = 'ok'
-  const bump = (to: QuickRiskLevel) => {
-    if (to === 'high' || (to === 'warn' && level === 'ok')) level = to
+  const flag = (text: string, to: 'high' | 'warn') => {
+    found.push({ text, level: to })
+    if (to === 'high' || level === 'ok') level = to
   }
   const liq = pool.reserveUsd
   const tx = pool.attrs.transactions?.h24
   const fdv = num(pool.attrs.fdv_usd)
 
-  if (liq === null || liq < 5_000) {
-    reasons.push(liq === null ? 'No liquidity data' : `Liquidity ${fmtUsd(liq)}`)
-    bump('high')
-  } else if (liq < 25_000) {
-    reasons.push(`Thin liquidity ${fmtUsd(liq)}`)
-    bump('warn')
-  }
-  if (pool.ageHours !== null && pool.ageHours < 1) {
-    reasons.push('Minutes old')
-    bump('warn')
-  } else if (pool.ageHours !== null && pool.ageHours < 24) {
-    reasons.push('Under a day old')
-    bump('warn')
-  }
+  if (liq === null || liq < 5_000) flag(liq === null ? 'No liquidity data' : `Liquidity ${fmtUsd(liq)}`, 'high')
+  else if (liq < 25_000) flag(`Thin liquidity ${fmtUsd(liq)}`, 'warn')
+  if (pool.ageHours !== null && pool.ageHours < 1) flag('Minutes old', 'warn')
+  else if (pool.ageHours !== null && pool.ageHours < 24) flag('Under a day old', 'warn')
   if (tx) {
     const buys = Number(tx.buys ?? 0)
     const sells = Number(tx.sells ?? 0)
-    if (buys >= 30 && sells === 0) {
-      reasons.push('Zero sells')
-      bump('high')
-    } else if (buys + sells >= 20 && sells / (buys + sells) >= 0.8) {
-      reasons.push('Heavy selling')
-      bump('warn')
+    const zeroSells = buys >= 30 && sells === 0
+    if (zeroSells) flag('Zero sells', 'high')
+    else if (buys + sells >= 20 && sells / (buys + sells) >= 0.8) flag('Heavy selling', 'warn')
+    // The full scan's line on distinct wallets: plenty of buyers, (almost) nobody who managed to sell. Wash-traded
+    // and honeypot launches look like this while their trade counts still look two-sided.
+    const buyers = num(tx.buyers)
+    const sellers = num(tx.sellers)
+    if (!zeroSells && buyers !== null && sellers !== null && buyers >= 200 && sellers / buyers < 0.05) {
+      const text = `${sellers.toLocaleString('en-US')} seller${sellers === 1 ? '' : 's'} vs ${buyers.toLocaleString('en-US')} buyers`
+      flag(text, sellers / buyers < 0.02 ? 'high' : 'warn')
     }
   }
   // Same guard as the full scan: a listed token, or one with real depth, is not flagged for its valuation.
   const listed = pool.base?.coingeckoCoinId != null
   if (!listed && fdv !== null && liq !== null && liq > 0 && liq < 250_000 && fdv / liq >= 500) {
     const ratio = fdv / liq
-    reasons.push(ratio >= 10_000 ? 'FDV over 10,000× liquidity' : `FDV ${Math.round(ratio).toLocaleString('en-US')}× liquidity`)
-    bump('warn')
+    flag(ratio >= 10_000 ? 'FDV over 10,000× liquidity' : `FDV ${Math.round(ratio).toLocaleString('en-US')}× liquidity`, 'warn')
   }
   const h1 = num(pool.attrs.price_change_percentage?.h1)
-  if (h1 !== null && h1 <= -40) {
-    reasons.push(`${Math.round(h1)}% in 1h`)
-    bump('high')
-  }
+  if (h1 !== null && h1 <= -40) flag(`${Math.round(h1)}% in 1h`, 'high')
+  // A card shows three reasons: the ones that made it high risk come first, so none of them is cut off.
+  const reasons = [...found.filter((r) => r.level === 'high'), ...found.filter((r) => r.level !== 'high')].map((r) => r.text)
   return { level, reasons: reasons.slice(0, 3) }
 }
 

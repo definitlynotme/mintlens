@@ -45,13 +45,21 @@ export function useCountUp(target: number, durationMs = 900): number {
   return instant ? target : value
 }
 
-/** Re-renders on an interval so "3m ago" labels stay honest. */
-export function useTicker(intervalMs = 30_000): number {
+/**
+ * Re-renders on an interval so "3m ago" labels stay honest. `live` is false while the screen is hidden (tabs stay
+ * mounted): it stops ticking, and catches up at once when it is back.
+ */
+export function useTicker(intervalMs = 30_000, live = true): number {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
+    if (!live) return
+    const catchUp = setTimeout(() => setNow(Date.now()), 0)
     const timer = setInterval(() => setNow(Date.now()), intervalMs)
-    return () => clearInterval(timer)
-  }, [intervalMs])
+    return () => {
+      clearTimeout(catchUp)
+      clearInterval(timer)
+    }
+  }, [intervalMs, live])
   return now
 }
 

@@ -9,26 +9,37 @@ import {
 
 import type { SolanaClient } from '@/features/cluster/data-access/create-solana-client'
 import type { MobileWallet } from '@/features/wallet/data-access/use-wallet-session'
-import { api } from '@/lib/api/client'
-import type { XRayResponse } from '@/lib/api/contract'
+import { api, ApiError } from '@/lib/api/client'
+import type { RiskVerdict, StampPrepareResponse, XRayResponse } from '@/lib/api/contract'
+import { FriendlyError, isMethodUnsupported, isNetworkUnsupported, isWalletStop } from '@/lib/errors'
+import { readRpc } from '@/lib/rpc'
 import { recordStamp, type StampRecord } from '@/lib/storage'
+import { verdictLabel } from '@/lib/theme'
 
 export type StampCluster = 'devnet' | 'mainnet'
 
 /** Memo transactions cost one signature (5,000 lamports); keep a small margin. */
 const MIN_FEE_LAMPORTS = 10_000n
 
-export class InsufficientSolError extends Error {
+export class InsufficientSolError extends FriendlyError {
   readonly cluster: StampCluster
-
   constructor(cluster: StampCluster) {
     super(
-      cluster === 'devnet'
-        ? 'This wallet has no devnet SOL to pay the network fee.'
-        : 'This wallet needs a little SOL to pay the network fee.',
+      'Not enough SOL',
+      cluster === 'mainnet'
+        ? 'This wallet needs a little SOL to pay the network fee.'
+        : 'This wallet has no devnet SOL to pay the network fee.',
     )
     this.name = 'InsufficientSolError'
     this.cluster = cluster
+  }
+}
+
+/** A known refusal before broadcast. Only a new, explicit tap may change the fee payer. */
+export class StampSponsorshipError extends FriendlyError {
+  constructor(reason: string) {
+    super('Free stamp unavailable', reason)
+    this.name = 'StampSponsorshipError'
   }
 }
 
@@ -37,60 +48,146 @@ export function explorerTxUrl(signature: string, cluster: StampCluster): string 
 }
 
 /**
- * Writes the current verdict on-chain as a Memo signed by the user's wallet.
- *
- * - Devnet, relayer available: the wallet only signs (`sign_transactions`), the MintLens
- *   relayer pays the fee and broadcasts — works with a brand-new, empty wallet.
- * - Otherwise: the wallet signs and sends (`sign_and_send_transactions`) and pays the fee itself.
+ * The memo as the API writes it, from the scan on screen. The API words it from its own latest scan
+ * when the stamp is prepared, so the verdict or the time can differ from this preview.
  */
+export function memoPreview(xray: XRayResponse): string {
+  const symbol = xray.token.symbol.replace(/[^\x20-\x7E]/g, '').slice(0, 12) || 'TOKEN'
+  return `MintLens X-Ray | ${symbol} ${xray.mint} | ${verdictLabel(xray.risk.verdict)} ${xray.risk.score}/100 | ${xray.fetchedAt.slice(0, 19)}Z`
+}
+
+const MEMO_VERDICT: Record<string, RiskVerdict> = {
+  'LOW RISK': 'SAFE',
+  CAUTION: 'CAUTION',
+  'HIGH RISK': 'DANGER',
+  UNKNOWN: 'UNKNOWN',
+}
+
+/** Reads the verdict and score the API actually wrote into the memo. */
+function signedVerdict(memo: string): { verdict: RiskVerdict; score: number } | null {
+  const match = /\| (LOW RISK|CAUTION|HIGH RISK|UNKNOWN) (\d{1,3})\/100 \|/.exec(memo)
+  return match ? { verdict: MEMO_VERDICT[match[1]], score: Number(match[2]) } : null
+}
+
+/** The relayer's daily allowance of free stamps ran out (when the stamp was prepared, or when it was sent). */
+function isStampQuota(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.code === 'stamp_quota'
+}
+
+async function signAndSend({
+  client,
+  cluster,
+  getWallet,
+  prepared,
+  walletAddress,
+}: {
+  client: SolanaClient
+  cluster: StampCluster
+  getWallet: () => Promise<MobileWallet>
+  prepared: StampPrepareResponse
+  walletAddress: string
+}): Promise<{ explorerUrl: string; signature: string }> {
+  const transaction = getTransactionDecoder().decode(getBase64Encoder().encode(prepared.transaction))
+  const [{ value: balance }, slot] = await Promise.all([
+    readRpc(
+      (abortSignal) =>
+        client.rpc.getBalance(toAddress(walletAddress), { commitment: 'confirmed' }).send({ abortSignal }),
+      { resend: true },
+    ),
+    readRpc((abortSignal) => client.rpc.getSlot({ commitment: 'confirmed' }).send({ abortSignal }), { resend: true }),
+  ])
+  if (balance < MIN_FEE_LAMPORTS) throw new InsufficientSolError(cluster)
+  // A lower bound a little behind the tip, so a wallet RPC node that lags slightly still accepts it.
+  const minContextSlot = slot > 50n ? slot - 50n : 0n
+  const signatureBytes = await (await getWallet()).signAndSendTransactions(transaction, minContextSlot)
+  const signature = getBase58Decoder().decode(signatureBytes)
+  return { signature, explorerUrl: explorerTxUrl(signature, cluster) }
+}
+
+/** A request has one network and one payer. Never turn a failed signature into a paid retry. */
 export async function executeStamp({
   client,
   cluster,
-  wallet,
+  getWallet,
+  selfPay = false,
+  sponsorCluster = 'devnet',
   walletAddress,
   xray,
 }: {
   client: SolanaClient
   cluster: StampCluster
-  wallet: MobileWallet
+  getWallet: () => Promise<MobileWallet>
+  selfPay?: boolean
+  sponsorCluster?: StampCluster
   walletAddress: string
   xray: XRayResponse
 }): Promise<StampRecord> {
-  const prepared = await api.stampPrepare({ wallet: walletAddress, mint: xray.mint, cluster })
-  const codec = { decode: getTransactionDecoder(), encode: getTransactionEncoder() }
-  const transaction = codec.decode.decode(getBase64Encoder().encode(prepared.transaction))
-
-  let signature: string
-  let explorerUrl: string
-
-  if (prepared.sponsored) {
-    const signed = await wallet.signTransactions(transaction)
-    const wire = getBase64Decoder().decode(codec.encode.encode(signed))
-    const submitted = await api.stampSubmit({ transaction: wire, ticket: prepared.ticket })
-    signature = submitted.signature
-    explorerUrl = submitted.explorerUrl
-  } else {
-    const [{ value: balance }, slot] = await Promise.all([
-      client.rpc.getBalance(toAddress(walletAddress), { commitment: 'confirmed' }).send(),
-      client.rpc.getSlot({ commitment: 'confirmed' }).send(),
-    ])
-    if (balance < MIN_FEE_LAMPORTS) throw new InsufficientSolError(cluster)
-    // A lower bound a little behind the tip, so a wallet RPC node that lags slightly still accepts it.
-    const minContextSlot = slot > 50n ? slot - 50n : 0n
-    const signatureBytes = await wallet.signAndSendTransactions(transaction, minContextSlot)
-    signature = getBase58Decoder().decode(signatureBytes)
-    explorerUrl = explorerTxUrl(signature, cluster)
+  if (!selfPay && cluster !== sponsorCluster) {
+    throw new FriendlyError('Network mismatch', 'Switch MintLens and your wallet to the sponsored network first.')
   }
 
+  let prepared: StampPrepareResponse
+  try {
+    prepared = await api.stampPrepare({
+      wallet: walletAddress,
+      mint: xray.mint,
+      cluster,
+      ...(selfPay ? { selfPay: true } : {}),
+    })
+  } catch (failure) {
+    if (!selfPay && isStampQuota(failure)) throw new StampSponsorshipError(failure.message)
+    throw failure
+  }
+  if (prepared.cluster !== cluster) {
+    throw new FriendlyError(
+      'Network changed',
+      'The stamp is for a different network. Close this sheet and check your settings.',
+    )
+  }
+  if (!selfPay && prepared.sponsored === false) {
+    throw new StampSponsorshipError('The relayer cannot cover this stamp right now. No fee was charged.')
+  }
+  if (prepared.sponsored !== !selfPay || (prepared.feePayer === walletAddress) !== selfPay) {
+    throw new FriendlyError('Fee payer changed', 'The fee payer did not match your choice. No signature was requested.')
+  }
+
+  let sent: { explorerUrl: string; signature: string }
+  if (selfPay) {
+    sent = await signAndSend({ client, cluster, getWallet, prepared, walletAddress })
+  } else {
+    const transaction = getTransactionDecoder().decode(getBase64Encoder().encode(prepared.transaction))
+    const wallet = await getWallet()
+    let signed: typeof transaction
+    try {
+      signed = await wallet.signTransactions(transaction)
+    } catch (failure) {
+      if (isWalletStop(failure) || isNetworkUnsupported(failure) || !isMethodUnsupported(failure)) throw failure
+      throw new StampSponsorshipError(
+        'This wallet cannot sign without sending. Try another wallet or pay the network fee yourself.',
+      )
+    }
+    const wire = getBase64Decoder().decode(getTransactionEncoder().encode(signed))
+    try {
+      sent = await api.stampSubmit({ transaction: wire, ticket: prepared.ticket })
+    } catch (failure) {
+      if (isStampQuota(failure)) throw new StampSponsorshipError(failure.message)
+      throw failure
+    }
+  }
+
+  const written = signedVerdict(prepared.memo)
   const record = {
     mint: xray.mint,
     symbol: xray.token.symbol,
-    verdict: xray.risk.verdict,
-    score: xray.risk.score,
-    signature,
-    cluster,
-    explorerUrl,
+    verdict: written?.verdict ?? xray.risk.verdict,
+    score: written?.score ?? xray.risk.score,
+    signature: sent.signature,
+    // Where it landed: the sponsored network, or the wallet's own for a stamp it paid for.
+    cluster: prepared.cluster,
+    explorerUrl: sent.explorerUrl,
     sponsored: prepared.sponsored,
+    wallet: walletAddress,
+    memo: prepared.memo,
   }
   recordStamp(record)
   return { ...record, at: Date.now() }

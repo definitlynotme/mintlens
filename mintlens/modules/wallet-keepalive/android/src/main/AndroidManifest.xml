@@ -1,0 +1,14 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+  <application>
+    <!-- Runs only while a wallet request is open (WalletKeepAliveService). shortService needs no other permission
+         and has a 3-minute limit on Android 14+; older versions ignore the type and run a plain foreground service. -->
+    <service
+      android:name="com.mintlens.walletkeepalive.WalletKeepAliveService"
+      android:exported="false"
+      android:foregroundServiceType="shortService"
+      android:stopWithTask="true" />
+  </application>
+</manifest>

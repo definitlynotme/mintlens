@@ -8,7 +8,7 @@ import { StyleSheet, View, useWindowDimensions } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { Button, IconButton, Txt } from '@/components/ui'
-import { destinationFor, type Destination } from '@/lib/extract'
+import { destinationFor, hrefFor, type Destination } from '@/lib/extract'
 import { haptic } from '@/lib/haptics'
 import { alpha, colors, radius, space } from '@/lib/theme'
 
@@ -35,10 +35,7 @@ export default function ScanScreen() {
   function go(destination: Destination) {
     handled.current = true
     haptic.success()
-    if (destination.kind === 'token') router.replace({ pathname: '/token/[mint]', params: { mint: destination.value } })
-    else if (destination.kind === 'wallet')
-      router.replace({ pathname: '/wallet/[address]', params: { address: destination.value } })
-    else router.replace({ pathname: '/', params: { q: destination.value } })
+    router.replace(hrefFor(destination))
   }
 
   function onScanned(result: BarcodeScanningResult) {

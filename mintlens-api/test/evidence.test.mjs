@@ -236,3 +236,149 @@ test('the main pool is the busiest real pool: junk reserves and churned tiny poo
   const pulled = [pool('drained', 900_000, 400_000), pool('side', 2_000, 500)]
   assert.equal(pickTopPool(pulled, 'T', 50).address, 'drained')
 })
+
+/**
+ * SKR as a brand-new token: CoinGecko has not published its own liquidity figure yet, and it has one pool per entry
+ * of `reserves` (null: a pool without a reserve). `listed: false` takes the CoinGecko listing away as well.
+ */
+function freshSkr(reserves, { listed = true, tokenDown = false } = {}) {
+  return mockFetch({
+    cg: (call) => {
+      if (call.path.endsWith(`/tokens/${SKR}`)) {
+        if (tokenDown) return rateLimited()
+        const body = fixture('fx_skr_token.json')
+        delete body.data.attributes.total_reserve_in_usd
+        if (!listed) body.data.attributes.coingecko_coin_id = null
+        return jsonResponse(body)
+      }
+      if (!listed && call.path.endsWith(`/tokens/${SKR}/info`)) {
+        const body = fixture('fx_skr_info.json')
+        body.data.attributes.coingecko_coin_id = null
+        return jsonResponse(body)
+      }
+      if (call.path.endsWith(`/tokens/${SKR}/pools`)) {
+        const body = fixture('fx_skr_pools.json')
+        body.data = body.data.slice(0, reserves.length)
+        body.data.forEach((pool, i) => {
+          pool.attributes.reserve_in_usd = reserves[i] === null ? null : String(reserves[i])
+        })
+        return jsonResponse(body)
+      }
+      return undefined
+    },
+  })
+}
+
+test('without the token figure, a complete pool list caps liquidity: under $5K is High risk and not left unchecked', async () => {
+  const x = await xray(freshSkr([900, 480]))
+  assert.equal(x.market.liquidityUsd, null, 'the token figure is never made up from the pools')
+  assert.equal(x.market.poolReserveUsd, 1380)
+  const liq = x.risk.checks.find((c) => c.id === 'liquidity')
+  assert.equal(liq.label, 'Liquidity at most $1.38K')
+  assert.equal(liq.severity, 'fail')
+  assert.ok(x.risk.criticalFlags.includes('Liquidity under $5K (at most $1.38K)'))
+  assert.equal(x.risk.verdict, 'DANGER')
+  assert.ok(!x.risk.gaps.includes('token liquidity'), 'the liquidity check reached a conclusion')
+  assert.equal(x.risk.recommendedSlippageBps, 500)
+})
+
+test('a pool ceiling of $25K or more is reported but decides nothing: liquidity stays an open gap', async () => {
+  const x = await xray(freshSkr([50_000, 24_000]))
+  assert.equal(x.market.poolReserveUsd, 74_000)
+  const liq = x.risk.checks.find((c) => c.id === 'liquidity')
+  assert.equal(liq.label, 'Liquidity unknown')
+  assert.match(liq.detail, /Its pools hold \$74\.0K in total, counting both sides\.$/)
+  assert.ok(x.risk.gaps.includes('token liquidity'))
+  assert.notEqual(x.risk.verdict, 'SAFE')
+  assert.equal(x.risk.recommendedSlippageBps, 300)
+})
+
+test('no ceiling from a pool list that is cut off or has a pool without a reserve', async () => {
+  // A full page of pools (20): more may exist beyond it.
+  const page = await xray(mockFetch({ cg: override('', (body) => delete body.data.attributes.total_reserve_in_usd) }))
+  assert.equal(page.market.poolCount, 20)
+  assert.equal('poolReserveUsd' in page.market, false)
+  resetAll()
+  const partial = await xray(freshSkr([900, null]))
+  assert.equal('poolReserveUsd' in partial.market, false)
+  assert.equal(partial.risk.checks.find((c) => c.id === 'liquidity').label, 'Liquidity unknown')
+  assert.ok(partial.risk.gaps.includes('token liquidity'))
+  resetAll()
+  // With the token figure present there is no ceiling either.
+  const known = await xray(mockFetch())
+  assert.ok(known.market.liquidityUsd > 0)
+  assert.equal('poolReserveUsd' in known.market, false)
+})
+
+test('an unlisted token with no liquidity figure anywhere is High risk; a listed one stays "Liquidity unknown"', async () => {
+  const unlisted = await xray(freshSkr([null, null], { listed: false }))
+  assert.equal(unlisted.token.verified, false)
+  const liq = unlisted.risk.checks.find((c) => c.id === 'liquidity')
+  assert.equal(liq.label, 'No liquidity figure')
+  assert.ok(unlisted.risk.criticalFlags.includes('No reported liquidity on an unlisted token'))
+  assert.equal(unlisted.risk.verdict, 'DANGER')
+  resetAll()
+  const listed = await xray(freshSkr([null, null]))
+  assert.equal(listed.token.verified, true)
+  assert.equal(listed.risk.checks.find((c) => c.id === 'liquidity').label, 'Liquidity unknown')
+  assert.ok(!listed.risk.criticalFlags.includes('No reported liquidity on an unlisted token'))
+  resetAll()
+  // When the token's own endpoint failed, its figure was never asked: absence is not evidence then.
+  const down = await xray(freshSkr([null, null], { listed: false, tokenDown: true }))
+  assert.ok(down.risk.gaps.includes('price data'))
+  assert.equal(down.risk.checks.find((c) => c.id === 'liquidity').label, 'Liquidity unknown')
+})
+
+/**
+ * SKR's pool list with SKR moved to the quote side of the pools `toQuote(i)` picks (pools that already have it there
+ * stay as they are). Base-side pools report one price change and quote-side pools another, so the test can tell
+ * which one the X-Ray used.
+ */
+function skrPools(toQuote, { busiest = false } = {}) {
+  const skrId = `solana_${SKR}`
+  return (call) => {
+    if (!call.path.endsWith(`/tokens/${SKR}/pools`)) return undefined
+    const body = fixture('fx_skr_pools.json')
+    body.data.forEach((pool, i) => {
+      const a = pool.attributes
+      const r = pool.relationships
+      if (toQuote(i) && r.base_token.data.id === skrId) {
+        ;[r.base_token, r.quote_token] = [r.quote_token, r.base_token]
+        ;[a.base_token_price_usd, a.quote_token_price_usd] = [a.quote_token_price_usd, a.base_token_price_usd]
+        if (busiest) {
+          a.reserve_in_usd = '1000000'
+          a.volume_usd = { ...a.volume_usd, h24: '3000000' }
+        }
+      }
+      a.price_change_percentage = r.base_token.data.id === skrId ? { m5: '0.1', h1: '-1.2', h6: '2.5', h24: '-3.3' } : { m5: '9', h1: '9', h6: '9', h24: '55' }
+    })
+    return jsonResponse(body)
+  }
+}
+
+const simplePrice = (h24) => (call) =>
+  call.path.includes('/simple/networks/solana/token_price/')
+    ? jsonResponse({ data: { id: 'p', type: 'simple_token_price', attributes: { token_prices: { [SKR]: '0.03' }, h24_price_change_percentage: { [SKR]: h24 } } } })
+    : undefined
+
+test('the price change is the token\'s own: from a pool where it is the base, even when the busiest pool has it as the quote', async () => {
+  const fetchFn = mockFetch({ cg: skrPools((i) => i === 0, { busiest: true }) })
+  const x = await xray(fetchFn)
+  assert.deepEqual(x.market.change, { m5: 0.1, h1: -1.2, h6: 2.5, h24: -3.3 })
+  assert.equal(fetchFn.cgCalls().some((c) => c.path.includes('/simple/')), false, 'no extra call when a pool has it')
+})
+
+test('a token that is only ever the quote side gets its 24h change from the simple price; shorter windows stay unknown', async () => {
+  const pools = skrPools(() => true)
+  const fetchFn = mockFetch({ cg: (call) => simplePrice('-0.0916')(call) ?? pools(call) })
+  const x = await xray(fetchFn)
+  assert.deepEqual(x.market.change, { m5: null, h1: null, h6: null, h24: -0.0916 })
+  const asked = fetchFn.cgCalls().find((c) => c.path.includes('/simple/networks/solana/token_price/'))
+  assert.equal(asked.path.endsWith(`/token_price/${SKR}`), true)
+  assert.equal(asked.query.include_24hr_price_change, 'true')
+  assert.equal(x.market.priceUsd, Number(fixture('fx_skr_token.json').data.attributes.price_usd), 'the price is still the token figure')
+  resetAll()
+  // No answer from the simple price: the change is unknown, never borrowed from a pool where the token is the quote.
+  const none = await xray(mockFetch({ cg: skrPools(() => true) }))
+  assert.deepEqual(none.market.change, { m5: null, h1: null, h6: null, h24: null })
+})

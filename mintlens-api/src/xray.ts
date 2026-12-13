@@ -14,11 +14,14 @@ import {
   type TokenIdentity,
   type TradeRow,
   type TraderRow,
+  type XRayExtraResponse,
   type XRayResponse,
 } from './contract.ts'
 import { memo, recall, remember, type Ctx } from './ctx.ts'
+import { LOOKALIKE_METHOD, lookalikeCheck } from './lookalike.ts'
+import { isTransientExit, lpExitCheck } from './lp.ts'
 import { aggregateFlow, cleanImage, isBaseOf, parsePools, toPoolSummary, type PoolView } from './pools.ts'
-import { scoreRisk, type RiskFacts } from './scoring.ts'
+import { THIN_LIQUIDITY_USD, scoreRisk, type RiskFacts } from './scoring.ts'
 import { fetchLargestAccounts, fetchMintOnchain, isSolanaAddress, type LargestAccount, type MintOnchainInfo } from './solana.ts'
 import { stateOf, type GetOptions, type UpstreamResult } from './upstream.ts'
 import { HttpError, num, round, shortAddress, withDeadline } from './util.ts'
@@ -122,6 +125,11 @@ function buildMarket(mint: string, t: Json | null, pools: PoolView[], top: PoolV
   const poolVolume = pools.reduce((sum, p) => sum + volume24h(p), 0)
   const ages = pools.map((p) => p.ageHours).filter((a): a is number => a !== null)
   const topPrice = top ? (isBaseOf(top, mint) ? num(top.attrs.base_token_price_usd) : num(top.attrs.quote_token_price_usd)) : null
+  const liquidityUsd = num(t?.total_reserve_in_usd)
+  // Brand-new tokens have pools before CoinGecko publishes their own liquidity figure. The pools' reserves, both sides
+  // counted, cap that figure: reported as an upper bound, and only from a complete list where every pool has one.
+  const reserves = pools.map((p) => p.reserveUsd)
+  const ceilingKnown = liquidityUsd === null && pools.length > 0 && pools.length < POOL_PAGE_SIZE && reserves.every((r) => r !== null)
   return {
     priceUsd: num(t?.price_usd) ?? topPrice,
     change: { m5: num(change.m5), h1: num(change.h1), h6: num(change.h6), h24: num(change.h24) },
@@ -129,7 +137,8 @@ function buildMarket(mint: string, t: Json | null, pools: PoolView[], top: PoolV
     marketCapUsd: num(t?.market_cap_usd),
     volume24hUsd: num(t?.volume_usd?.h24) ?? (pools.length > 0 ? poolVolume : null),
     // The token's own figure only. A sum of pool reserves counts both sides of every pool, mispriced ones included.
-    liquidityUsd: num(t?.total_reserve_in_usd),
+    liquidityUsd,
+    ...(ceilingKnown ? { poolReserveUsd: round(reserves.reduce<number>((sum, r) => sum + (r ?? 0), 0), 2) } : {}),
     poolCount: pools.length,
     oldestPoolAgeHours: ages.length > 0 ? Math.max(...ages) : null,
     oldestPoolAgeIsLowerBound: pools.length >= POOL_PAGE_SIZE,
@@ -429,14 +438,21 @@ async function composeXRay(ctx: Ctx, mint: string): Promise<XRayResponse | null>
     // CoinGecko tracks LP adds and removes on some DEXes only (PumpSwap and Meteora DAMM v2 at the time of writing).
     // The list is learned from its answers rather than hardcoded, and a DEX without the feed is not asked again for a while.
     const liquidityFeedKey = `liquidity-feed-missing:${mainPool.dex}`
-    const [liqRes, tradesRes] = await Promise.all([
+    // Pools report the price change of their base token only. The main pool already is the most relevant pool where
+    // the token is the base whenever there is one, so a quote-side main pool means no pool reports the token's own
+    // change (USDC: every pool is X / USDC). CoinGecko's simple token price has its 24h change; shorter windows stay unknown.
+    const quoteOnly = !isBaseOf(mainPool, mint)
+    const [liqRes, tradesRes, priceRes] = await Promise.all([
       recall<boolean>(liquidityFeedKey)
         ? Promise.resolve(NOT_TRACKED)
         : optional(`${NET}/pools/${mainPool.address}/liquidity_events`, { ttl: 60, analystOnly: true, query: { per_page: LIQUIDITY_EVENT_PAGE } }),
       optional(`${NET}/pools/${mainPool.address}/trades`, { ttl: 30, query: { trade_volume_in_usd_greater_than: Math.round(whaleFloor) } }),
+      quoteOnly ? optional(`/onchain/simple/networks/solana/token_price/${mint}`, { ttl: 60, query: { include_24hr_price_change: true } }) : Promise.resolve(null),
     ])
     if (!liqRes.ok && liqRes.state === 'not_tracked') remember(liquidityFeedKey, true, NOT_TRACKED_MS)
-    return { top: mainPool, ranked, market: marketNow, liqRes, tradesRes }
+    const h24 = priceRes?.ok ? num(priceRes.data?.data?.attributes?.h24_price_change_percentage?.[mint]) : null
+    const market = h24 !== null && marketNow.change.h24 === null ? { ...marketNow, change: { ...marketNow.change, h24 } } : marketNow
+    return { top: mainPool, ranked, market, liqRes, tradesRes }
   })
 
   const holdersWork = optional(`${NET}/tokens/${mint}/top_holders`, { ttl: 180, analystOnly: true, query: { holders: 20, include_pnl_details: true } }, QUICK_ANSWER_MS)
@@ -528,6 +544,9 @@ async function composeXRay(ctx: Ctx, mint: string): Promise<XRayResponse | null>
   const facts: RiskFacts = {
     hasMarket: pools.length > 0 || (market.liquidityUsd ?? 0) > 0,
     liquidityUsd: market.liquidityUsd,
+    liquidityCeilingUsd: market.poolReserveUsd ?? null,
+    // "No figure anywhere" is only evidence when the token's own figure was actually asked for and answered.
+    noPoolReserves: !isTransient(tokenRes) && pools.length > 0 && pools.every((p) => p.reserveUsd === null),
     fdvUsd: market.fdvUsd,
     oldestPoolAgeHours: market.oldestPoolAgeHours,
     poolAgeIsLowerBound: market.oldestPoolAgeIsLowerBound === true,
@@ -559,8 +578,9 @@ async function composeXRay(ctx: Ctx, mint: string): Promise<XRayResponse | null>
     coverage: { available: counted.filter((s) => s.state === 'ok').length, total: counted.length },
     unavailable: [
       ...(isTransient(tokenRes) ? ['price data'] : []),
-      // The token answered but without its liquidity figure, which nothing else may stand in for.
-      ...(!isTransient(tokenRes) && market.liquidityUsd === null && pools.length > 0 ? ['token liquidity'] : []),
+      // The token answered but without its liquidity figure, which nothing else may stand in for. A pool-reserve
+      // ceiling under the thin line settles the check anyway: it is then not left open.
+      ...(!isTransient(tokenRes) && market.liquidityUsd === null && pools.length > 0 && !((market.poolReserveUsd ?? Infinity) < THIN_LIQUIDITY_USD) ? ['token liquidity'] : []),
       ...(isTransient(infoRes) ? ['token security info'] : []),
       ...(isTransient(poolsRes) ? ['pools and order flow'] : []),
     ],
@@ -632,4 +652,70 @@ export async function buildOhlcv(ctx: Ctx, mint: string, range: ChartRange, pool
   }
   candles.sort((a, b) => a[0] - b[0])
   return { mint, range, pool, candles, attribution: ATTRIBUTION }
+}
+
+/** How long one extra check may take before it is reported as not checked. */
+const EXTRA_CHECK_MS = 9_000
+/** The extras are cached per token this long per isolate (each check caches its own reads for longer). */
+const EXTRA_CACHE_MS = 60_000
+
+/**
+ * Checks shown beside the X-Ray that never change its score or verdict: can the main pool's liquidity be pulled in one
+ * transaction, and which other Solana tokens use the same ticker. Served apart from the X-Ray so neither its latency nor
+ * the track record's request budget changes. The token and pool reads are the ones the X-Ray has just made, so they
+ * are memory-cache hits when the app asks right after a scan.
+ */
+export async function buildXRayExtra(ctx: Ctx, mint: string): Promise<XRayExtraResponse> {
+  if (!isSolanaAddress(mint)) throw new HttpError(400, 'Not a valid Solana token address', 'bad_mint')
+  // Kept only when both checks answered: each check caches its own good reads, so a retry redoes only the missing one.
+  return memo(`xray-extra:${mint}`, EXTRA_CACHE_MS, () => composeExtra(ctx, mint), (v) => v.exit.status !== 'not_checked' && v.lookalikes.status !== 'not_checked' && !isTransientExit(v.exit))
+}
+
+/** The route's Cache-Control: a response with a check that did not answer is not cached anywhere. */
+export function extraCacheControl(extra: XRayExtraResponse): string {
+  return extra.exit.status === 'not_checked' || isTransientExit(extra.exit) || extra.lookalikes.status === 'not_checked' ? 'no-store' : 'public, max-age=60'
+}
+
+async function composeExtra(ctx: Ctx, mint: string): Promise<XRayExtraResponse> {
+  const [tokenRes, infoRes, bundle] = await Promise.all([
+    ctx.cg.get<Json>(`${NET}/tokens/${mint}`, { ttl: 30 }),
+    ctx.cg.get<Json>(`${NET}/tokens/${mint}/info`, { ttl: 300 }),
+    loadPools(ctx, mint),
+  ])
+  const t: Json | null = tokenRes.ok ? (tokenRes.data?.data?.attributes ?? null) : null
+  const i: Json | null = infoRes.ok ? (infoRes.data?.data?.attributes ?? null) : null
+  if (isTransient(tokenRes) && isTransient(bundle.result)) {
+    const limited = [tokenRes, bundle.result].some((r) => !r.ok && r.state === 'rate_limited')
+    throw new HttpError(503, limited ? 'CoinGecko rate limit reached. Try again in a minute.' : 'CoinGecko data is temporarily unavailable. Try again shortly.', limited ? 'rate_limited' : 'upstream_unavailable')
+  }
+  // The same main pool the X-Ray scores and charts.
+  const top = pickTopPool(bundle.pools, mint, num(t?.total_reserve_in_usd))
+  const identity = buildIdentity(mint, t, i, null)
+  const ages = bundle.pools.map((p) => p.ageHours).filter((a): a is number => a !== null)
+  const notChecked = <T extends { status: string; summary: string }>(fallback: T): T => ({ ...fallback, status: 'not_checked', summary: 'Not checked: the check timed out.' })
+  const exitFallback = notChecked({ status: 'not_checked' as const, summary: '', pool: top ? { address: top.address, dex: top.dex, liquidityUsd: top.reserveUsd } : null, creator: null, creatorLpPct: null, lockedPct: null, evidence: [] })
+  const poolsFailed = !bundle.result.ok && bundle.result.state !== 'not_found'
+  const tickerUnread = t === null && i === null
+  const tokenAbsent = !tokenRes.ok && tokenRes.state === 'not_found' && !infoRes.ok && infoRes.state === 'not_found'
+  const [exit, lookalikes] = await Promise.all([
+    poolsFailed
+      ? Promise.resolve({ ...exitFallback, summary: "Not checked: CoinGecko's pool list did not answer." })
+      : withDeadline(lpExitCheck(ctx, mint, top), EXTRA_CHECK_MS, exitFallback),
+    tickerUnread
+      ? Promise.resolve({ status: 'not_checked' as const, summary: tokenAbsent ? 'Not checked: CoinGecko has no token record for this mint.' : "Not checked: CoinGecko's token record did not answer.", symbol: identity.symbol, count: 0, rank: null, leader: null, ranked: [], method: LOOKALIKE_METHOD })
+      : withDeadline(
+      lookalikeCheck(ctx, {
+        mint,
+        symbol: identity.symbol,
+        name: identity.name,
+        liquidityUsd: num(t?.total_reserve_in_usd) === null ? null : round(num(t?.total_reserve_in_usd) as number, 2),
+        ageHours: ages.length > 0 ? round(Math.max(...ages), 1) : null,
+        gtScore: num(i?.gt_score) === null ? null : round(num(i?.gt_score) as number, 1),
+        listed: identity.coingeckoCoinId !== null,
+      }),
+      EXTRA_CHECK_MS,
+      notChecked({ status: 'not_checked' as const, summary: '', symbol: identity.symbol, count: 0, rank: null, leader: null, ranked: [], method: LOOKALIKE_METHOD }),
+    ),
+  ])
+  return { mint, fetchedAt: new Date().toISOString(), scored: false, exit, lookalikes, attribution: ATTRIBUTION }
 }

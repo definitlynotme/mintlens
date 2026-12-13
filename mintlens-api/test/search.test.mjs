@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
 import { handleRequest } from '../src/worker.ts'
 import { encodeBase58 } from '../src/solana.ts'
+import { tickerKey } from '../src/market.ts'
 import { BONK, SKR, TEST_KEY, USDC, WSOL, jsonResponse, mockFetch, resetAll } from './helpers.mjs'
 
 beforeEach(resetAll)
@@ -87,4 +88,79 @@ test('a search that fails upstream is a retryable 503, not an empty result', asy
   const res = await search('bonk', down)
   assert.equal(res.status, 503)
   assert.equal((await res.json()).code, 'upstream_unavailable')
+})
+
+// Live order for "WIF" on 2026-12-08: four small copycats, then dogwifhat fifth. Every one of them is listed.
+const WIF_MINT = 'EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm'
+const listedAs = (n, symbol, name) => token(fake(n), symbol, name, `coin-${n}`)
+const WIF_ROWS = [
+  [listedAs(20, 'Wif', 'Dog wif hat'), REAL.SOL, 19_300, 31],
+  [listedAs(21, 'wifout', 'wifout'), REAL.SOL, 40_000, 257],
+  [listedAs(22, 'wifbag', 'penguin wif backpack'), REAL.SOL, 8_000, 12],
+  [listedAs(23, 'WIFE', 'wifejak'), REAL.SOL, 3_000, 2],
+  [token(WIF_MINT, '$WIF', 'dogwifhat', 'dogwifcoin'), REAL.SOL, 3_400_000, 220_800],
+]
+
+/** Answers the search with `body` and records what was asked upstream. */
+function recording(body) {
+  const asked = []
+  const fetchFn = mockFetch({
+    cg: (call) => {
+      if (!call.path.endsWith('/search/pools')) return undefined
+      asked.push(call.query.query)
+      return jsonResponse(body)
+    },
+  })
+  return { asked, fetchFn }
+}
+
+test('tickers are matched bare: "$WIF" is as exact as "Wif", so dogwifhat leads on volume for WIF, wif and $WIF', async () => {
+  for (const q of ['WIF', 'wif', '$WIF', '$wif']) {
+    resetAll()
+    const { asked, fetchFn } = recording(payload(WIF_ROWS))
+    const body = await (await search(q, fetchFn)).json()
+    assert.deepEqual(body.hits.map((h) => h.symbol), ['$WIF', 'Wif', 'wifout', 'wifbag', 'WIFE'], q)
+    assert.equal(body.hits[0].mint, WIF_MINT)
+    assert.equal(body.query, q, 'the query is echoed as typed')
+    assert.deepEqual(asked, [q.replace(/^\$/, '')], 'the cashtag is not sent upstream')
+    assert.equal(body.addressMatch, undefined)
+  }
+})
+
+test('"$JUP" puts Jupiter first, ahead of busier tokens whose names only start with "Jup"', async () => {
+  const jup = token('JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN', 'JUP', 'Jupiter', 'jupiter-exchange-solana')
+  const rows = [
+    [listedAs(24, 'JLP', 'Jupiter Perps LP'), REAL.USDC, 900_000, 3_057_294],
+    [listedAs(25, 'JupUSD', 'Jupiter USD'), REAL.USDC, 800_000, 2_274_488],
+    [jup, REAL.USDC, 2_000_000, 1_302_121],
+  ]
+  const hits = (await (await search('$JUP', answering(payload(rows)))).json()).hits
+  assert.deepEqual(hits.map((h) => h.symbol), ['JUP', 'JLP', 'JupUSD'])
+})
+
+test('a name equal to the query counts as an exact match', async () => {
+  const rows = [
+    [listedAs(26, 'SEEKR', 'Seeker Pro'), REAL.SOL, 900_000, 90_000],
+    [REAL.SKR, REAL.USDC, 481_000, 42_000],
+  ]
+  const hits = (await (await search('seeker', answering(payload(rows)))).json()).hits
+  assert.equal(hits[0].mint, SKR, 'name "Seeker" beats the busier prefix match')
+})
+
+test('ticker keys drop cashtags, punctuation, spaces and case, and keep other scripts and emoji', () => {
+  assert.equal(tickerKey('$WIF'), 'wif')
+  assert.equal(tickerKey(' Dog wif hat '), 'dogwifhat')
+  assert.equal(tickerKey('BONK2.0'), 'bonk20')
+  assert.equal(tickerKey('狗狗币'), '狗狗币')
+  assert.equal(tickerKey('🐶'), '🐶', 'a symbol of emoji alone is compared as it is, not as an empty string')
+  assert.notEqual(tickerKey('🐶'), tickerKey('🐸'))
+})
+
+test('address queries and bare cashtags go upstream unchanged', async () => {
+  for (const q of [SKR, '$X', '$$']) {
+    resetAll()
+    const { asked, fetchFn } = recording(payload([]))
+    await search(q, fetchFn)
+    assert.deepEqual(asked, [q], q)
+  }
 })

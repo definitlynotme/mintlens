@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="wallet_keepalive_channel_name">Wallet requests</string>
+  <string name="wallet_keepalive_channel_description">Shown while MintLens waits for your wallet to answer a request.</string>
+  <string name="wallet_keepalive_title">Waiting for your wallet…</string>
+  <string name="wallet_keepalive_text">MintLens stays ready while you approve in your wallet.</string>
+</resources>

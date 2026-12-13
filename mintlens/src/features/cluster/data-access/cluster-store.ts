@@ -35,12 +35,13 @@ interface StoredClusterState {
   clusters?: StoredCluster[]
 }
 
-const DEFAULT_CLUSTER_ID = 'solana:devnet' as SolanaClusterId
+const DEFAULT_CLUSTER_ID = 'solana:mainnet' as SolanaClusterId
 
 /**
- * MintLens ships with two networks. Devnet is the default so that anyone testing the
- * app (including with the Solana Fake Wallet) signs real transactions without real
- * funds; Mainnet is one tap away for swaps. Market data is always mainnet.
+ * MintLens ships with two networks. Mainnet is the default: connecting and Sign In With Solana are off-chain and free,
+ * and every wallet serves mainnet on factory settings (Phantom serves devnet only in Testnet Mode). Verdict stamps go
+ * to the network the server sponsors, whatever the wallet is connected on. Devnet stays one tap away, for self-paid
+ * test stamps with devnet SOL. Market data is always mainnet.
  */
 export const DEFAULT_CLUSTERS = [
   {

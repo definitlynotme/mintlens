@@ -12,8 +12,9 @@ export const colors = {
   borderStrong: '#27365A',
   text: '#F2F6FC',
   textSecondary: '#A9B6CC',
-  textMuted: '#687891',
-  textFaint: '#465673',
+  // Captions sit at 11–12 px on dark cards: muted text keeps ≥4.5:1 on every surface, faint (icons, placeholders) ≥3:1.
+  textMuted: '#7A8AA4',
+  textFaint: '#5E6E8A',
   mint: '#3DF5B6',
   cyan: '#2BD9F5',
   violet: '#9A7BFF',

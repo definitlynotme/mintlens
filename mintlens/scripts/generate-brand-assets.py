@@ -162,7 +162,7 @@ def main() -> None:
     d = ImageDraw.Draw(banner)
     d.text((520, 170), "MintLens", font=font(112), fill=WHITE)
     d.text((524, 310), "Scan any Solana token.", font=font(44, bold=False), fill=(200, 212, 228))
-    d.text((524, 366), "Know the risk in 3 seconds.", font=font(44, bold=False), fill=MINT)
+    d.text((524, 366), "Know before you ape.", font=font(44, bold=False), fill=MINT)
     d.text((524, 470), "Data provided by CoinGecko", font=font(26, bold=False), fill=(132, 146, 166))
     save(banner.convert("RGB"), STORE / "banner-1200x600.png")
 

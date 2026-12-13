@@ -47,29 +47,47 @@ export function Attribution({ style, tier }: { style?: StyleProp<ViewStyle>; tie
         </Txt>
         <Ionicons color={colors.textMuted} name="open-outline" size={12} />
       </Pressable>
-      {tier ? (
-        <Txt color={colors.textFaint} variant="caption">
-          Source tier: {TIER_LABEL[tier]}
-        </Txt>
-      ) : null}
+      {tier ? <Txt variant="caption">Source tier: {TIER_LABEL[tier]}</Txt> : null}
     </View>
   )
 }
 
-/** One-line variant for tight spots (cards, sheets, the share image). */
-export function AttributionLine({ style }: { style?: StyleProp<ViewStyle> }) {
+/**
+ * Compact credit that sits right under the data it credits (the verdict card), so it is on the
+ * first screen. Each source is its own link; the full block stays at the bottom of the screen.
+ */
+export function AttributionInline({ style }: { style?: StyleProp<ViewStyle> }) {
   return (
-    <Pressable
-      accessibilityRole="link"
-      hitSlop={6}
-      onPress={() => open(ATTRIBUTION.coingecko.url)}
-      style={[styles.line, style]}
-    >
-      <Txt color={colors.textMuted} variant="caption">
-        {ATTRIBUTION.text}
-      </Txt>
-    </Pressable>
+    <View style={[styles.inline, style]}>
+      <Pressable
+        accessibilityRole="link"
+        hitSlop={6}
+        onPress={() => open(ATTRIBUTION.coingecko.url)}
+        style={styles.row}
+      >
+        <Ionicons color={colors.mint} name="analytics" size={12} />
+        <Txt color={colors.textMuted} variant="caption">
+          {ATTRIBUTION.coingecko.label}
+        </Txt>
+      </Pressable>
+      <Pressable
+        accessibilityRole="link"
+        hitSlop={6}
+        onPress={() => open(ATTRIBUTION.geckoterminal.url)}
+        style={styles.row}
+      >
+        <Ionicons color={colors.cyan} name="git-network" size={12} />
+        <Txt color={colors.textMuted} variant="caption">
+          {ATTRIBUTION.geckoterminal.label}
+        </Txt>
+      </Pressable>
+    </View>
   )
+}
+
+/** Variant for the foot of a screen or card: both credits, each its own link, centred. */
+export function AttributionLine({ style }: { style?: StyleProp<ViewStyle> }) {
+  return <AttributionInline style={[styles.line, style]} />
 }
 
 const styles = StyleSheet.create({
@@ -82,5 +100,13 @@ const styles = StyleSheet.create({
     backgroundColor: colors.bgElevated,
   },
   row: { flexDirection: 'row', alignItems: 'center', gap: 7 },
-  line: { alignItems: 'center', paddingVertical: 6 },
+  inline: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    columnGap: space.md,
+    rowGap: 4,
+    paddingHorizontal: space.sm,
+  },
+  line: { paddingVertical: 6 },
 })

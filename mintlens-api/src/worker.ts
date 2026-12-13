@@ -4,16 +4,30 @@ import { ATTRIBUTION, type ApiError, type HealthResponse } from './contract.ts'
 import { createCtx, memo, type Ctx } from './ctx.ts'
 import { sessionsConfigured, type Env } from './env.ts'
 import { ICON_PNG_BASE64 } from './icon.ts'
-import { landingPage, privacyPage, termsPage } from './pages.ts'
+import { landingPage, privacyPage, termsPage, trackRecordPage } from './pages.ts'
 import { buildRadar, buildRwaDetail, buildSearch, parseDuration, poolTokenOf } from './market.ts'
-import { prepareStamp, relayerStatus, sponsorshipAvailable, submitStamp } from './stamp.ts'
+import { prepareStamp, relayerStatus, sponsorshipAvailable, stampCluster, submitStamp } from './stamp.ts'
+import { seekerIdentity, seekerProfile } from './seeker.ts'
 import { base64ToBytes, probeRpc } from './solana.ts'
 import { getStore } from './store.ts'
 import { buildSwapQuote, buildSwapTransaction } from './swap.ts'
+import {
+  buildTrackReport,
+  isTrackDay,
+  meterFetch,
+  runTrackRecord,
+  trackCard,
+  trackCommitmentCanonical,
+  trackCommitments,
+  trackMethodCanonical,
+  trackSamplesCsv,
+  trackSamplesIndex,
+  trackSamplesJson,
+} from './trackrecord.ts'
 import type { FetchLike } from './upstream.ts'
 import { HttpError, cachedJson, errorJson, json, preflight, readJsonBody } from './util.ts'
 import { buildWalletAudit } from './wallet.ts'
-import { buildOhlcv, buildXRay, isSettled, parseRange } from './xray.ts'
+import { buildOhlcv, buildXRay, buildXRayExtra, extraCacheControl, isSettled, parseRange } from './xray.ts'
 
 // Not exported: workerd treats every named export of the main module as an entrypoint and refuses one that is not a handler.
 const VERSION = '1.1.0'
@@ -64,11 +78,25 @@ function clientKey(request: Request): string {
   return request.headers.get('CF-Connecting-IP') ?? request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ?? 'local'
 }
 
-function html(body: string): Response {
+function html(body: string, maxAge = 3600): Response {
   return new Response(body, {
-    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'X-Content-Type-Options': 'nosniff' },
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': `public, max-age=${maxAge}`, 'X-Content-Type-Options': 'nosniff' },
   })
 }
+
+function csv(body: string, filename: string): Response {
+  return new Response(body, {
+    headers: {
+      'Content-Type': 'text/csv; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Cache-Control': 'public, max-age=60',
+      'Access-Control-Allow-Origin': '*',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  })
+}
+
+const TOO_MANY = 'Too many requests from this device. Try again in a moment.'
 
 async function health(ctx: Ctx): Promise<HealthResponse> {
   return {
@@ -83,6 +111,7 @@ async function health(ctx: Ctx): Promise<HealthResponse> {
       // Swap quotes are sealed with the session secret, so swaps need it too.
       swap: sessionsConfigured(ctx.env),
       sessions: sessionsConfigured(ctx.env),
+      stampCluster: stampCluster(ctx.env),
     },
     attribution: ATTRIBUTION,
     time: new Date().toISOString(),
@@ -140,22 +169,78 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
       headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300', 'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff' },
     })
   }
+  if (method === 'GET' && path === '/track-record') {
+    // Built from storage rather than static: it counts against the same per-device read limit as the API.
+    const wait = rateLimit(`r:${clientKey(request)}`, 180, 60_000)
+    if (wait !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(wait) })
+    return html(trackRecordPage(await buildTrackReport(ctx)), 300)
+  }
   if (seg[0] !== 'v1') return errorJson(404, 'Not found', 'not_found')
 
   const ip = clientKey(request)
   const writes = method !== 'GET'
   const retryAfter = rateLimit(`${writes ? 'w' : 'r'}:${ip}`, writes ? 40 : 180, 60_000)
   // This server's own limit, not CoinGecko's: a code of its own so the app does not blame the data provider.
-  if (retryAfter !== null) return errorJson(429, 'Too many requests from this device. Try again in a moment.', 'client_rate_limited', { 'Retry-After': String(retryAfter) })
+  if (retryAfter !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(retryAfter) })
 
   // ── Public market data (all backed by CoinGecko) ──
   if (method === 'GET') {
     if (path === '/v1/health') return json(await health(ctx), 200, { 'Cache-Control': 'no-store' })
     if (path === '/v1/health/rpc') return json(await rpcStatus(ctx), 200, { 'Cache-Control': 'no-store' })
+    if (path === '/v1/track-record') return json(await buildTrackReport(ctx), 200, { 'Cache-Control': 'public, max-age=60' })
+    // A few kilobytes for the app's card, from the same report (one build a minute per isolate).
+    if (path === '/v1/track-record/card') return json(await trackCard(ctx), 200, { 'Cache-Control': 'public, max-age=60' })
+    if (path === '/v1/track-record/method') {
+      // Exactly the bytes the method's on-chain hash was taken of.
+      const canonical = await trackMethodCanonical()
+      return new Response(canonical.body, {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+          'Access-Control-Allow-Origin': '*',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Content-SHA256': canonical.sha256,
+        },
+      })
+    }
+    if (path === '/v1/track-record/samples' || path === '/v1/track-record/samples.csv') {
+      // Raw exports read up to a day of stored hours each: a tighter limit of their own.
+      const wait = rateLimit(`x:${ip}`, 30, 60_000)
+      if (wait !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(wait) })
+      const day = url.searchParams.get('day')
+      if (day !== null && !isTrackDay(day)) return errorJson(400, 'day must be a UTC date, YYYY-MM-DD.', 'invalid_day')
+      if (path === '/v1/track-record/samples') {
+        return json(day === null ? await trackSamplesIndex(ctx) : await trackSamplesJson(ctx, day), 200, { 'Cache-Control': 'public, max-age=60' })
+      }
+      if (day === null) return errorJson(400, 'Add ?day=YYYY-MM-DD. The days with data are listed at /v1/track-record/samples.', 'day_required')
+      return csv(await trackSamplesCsv(ctx, day), `mintlens-track-record-${day}.csv`)
+    }
+    if (path === '/v1/track-record/commitments') {
+      const wait = rateLimit(`x:${ip}`, 30, 60_000)
+      if (wait !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(wait) })
+      const hour = url.searchParams.get('hour')
+      if (hour === null) return json(await trackCommitments(ctx), 200, { 'Cache-Control': 'public, max-age=60' })
+      // Exactly the bytes the hour's on-chain hash was taken of: served as stored, never re-serialised.
+      const canonical = await trackCommitmentCanonical(ctx, hour)
+      return new Response(canonical.body, {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+          'Access-Control-Allow-Origin': '*',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Content-SHA256': canonical.sha256,
+        },
+      })
+    }
 
-    if (seg[1] === 'xray' && seg.length === 3) {
+    const isExtra = seg.length === 4 && seg[3] === 'extra'
+    if (seg[1] === 'xray' && (seg.length === 3 || isExtra)) {
       const wait = xrayBudget(ip, seg[2])
       if (wait !== null) return errorJson(429, 'Too many different tokens scanned from this device. Try again in a minute.', 'client_rate_limited', { 'Retry-After': String(wait) })
+      if (isExtra) {
+        const extra = await buildXRayExtra(ctx, seg[2])
+        return json(extra, 200, { 'Cache-Control': extraCacheControl(extra) })
+      }
       const xray = await buildXRay(ctx, seg[2])
       // A scan with gaps is never kept by clients or caches: the next request should try the missing sources again.
       if (xray?.risk.incomplete) return json(xray, 200, { 'Cache-Control': 'no-store' })
@@ -175,6 +260,12 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
     }
     if (path === '/v1/search') return cachedJson(await buildSearch(ctx, url.searchParams.get('q') ?? ''), 60)
     if (seg[1] === 'wallet' && seg.length === 3) return json(await buildWalletAudit(ctx, seg[2]), 200, { 'Cache-Control': 'private, max-age=20' })
+    if (seg[1] === 'seeker' && seg.length === 3) {
+      // A miss costs up to ~7 mainnet RPC reads: a tighter limit of its own.
+      const wait = rateLimit(`s:${ip}`, 30, 60_000)
+      if (wait !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(wait) })
+      return json(await seekerProfile(ctx, seg[2]), 200, { 'Cache-Control': 'private, max-age=300' })
+    }
     if (path === '/v1/swap/quote') return json(await buildSwapQuote(ctx, url.searchParams), 200, { 'Cache-Control': 'no-store' })
 
     // ── Wallet session ──
@@ -187,7 +278,12 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
 
   if (method === 'POST') {
     const noStore = { 'Cache-Control': 'no-store' }
-    if (path === '/v1/auth/siws') return json(await verifySignIn(ctx.env, await readJsonBody(request), url.origin), 200, noStore)
+    if (path === '/v1/auth/siws') {
+      const session = await verifySignIn(ctx.env, await readJsonBody(request), url.origin)
+      // Read the wallet's SGT and .skr name now, so the app's next /v1/seeker call is a cache hit.
+      ctx.waitUntil(seekerIdentity(ctx, session.wallet, { refresh: true }).catch(() => undefined))
+      return json(session, 200, noStore)
+    }
     if (path === '/v1/alerts') return json(await createAlert(ctx, await requireSession(request, ctx.env), await readJsonBody(request)), 201, noStore)
     if (path === '/v1/alerts/check') return json(await checkAlerts(ctx, await requireSession(request, ctx.env)), 200, noStore)
     if (path === '/v1/alerts/test') {
@@ -211,6 +307,13 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
 
 export async function handleRequest(request: Request, env: Env, fetchFn?: FetchLike, execution?: ExecutionContextLike): Promise<Response> {
   if (request.method === 'OPTIONS') return preflight()
+  // HEAD (link checkers, uptime monitors) is a GET without the body: same route, status and headers,
+  // and it counts as a read.
+  if (request.method.toUpperCase() === 'HEAD') {
+    const res = await handleRequest(new Request(request, { method: 'GET' }), env, fetchFn, execution)
+    await res.body?.cancel()
+    return new Response(null, { status: res.status, statusText: res.statusText, headers: res.headers })
+  }
   const ctx = createCtx(env, fetchFn, execution ? (work) => execution.waitUntil(work) : undefined)
   try {
     return await route(request, ctx)
@@ -224,11 +327,21 @@ export async function handleRequest(request: Request, env: Env, fetchFn?: FetchL
   }
 }
 
+/**
+ * One cron invocation: the watchdog first, then the track record with whatever is left of the invocation's
+ * subrequests (the meter counts both). A failure in one never stops the other.
+ */
+async function runCron(ctx: Ctx, spent: () => number, scheduledTime?: number): Promise<void> {
+  await runScheduledChecks(ctx).catch((error) => console.error('mintlens-api watchdog round failed:', error instanceof Error ? error.message : 'unknown'))
+  await runTrackRecord(ctx, { spent, scheduledTime }).catch((error) => console.error('mintlens-api track record round failed:', error instanceof Error ? error.message : 'unknown'))
+}
+
 export default {
   fetch(request: Request, env: Env, execution: ExecutionContextLike): Promise<Response> {
     return handleRequest(request, env, undefined, execution)
   },
-  async scheduled(_event: unknown, env: Env, execution: ExecutionContextLike): Promise<void> {
-    execution.waitUntil(runScheduledChecks(createCtx(env, undefined, (work) => execution.waitUntil(work))))
+  async scheduled(event: { scheduledTime?: number }, env: Env, execution: ExecutionContextLike): Promise<void> {
+    const meter = meterFetch((input, init) => fetch(input, init))
+    execution.waitUntil(runCron(createCtx(env, meter.fetch, (work) => execution.waitUntil(work)), meter.spent, event?.scheduledTime))
   },
 }

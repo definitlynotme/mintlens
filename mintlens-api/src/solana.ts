@@ -468,11 +468,53 @@ export async function fetchWalletTokens(
   }
 }
 
+export const COMPUTE_BUDGET_PROGRAM = 'ComputeBudget111111111111111111111111111111'
+
+/** A Compute Budget instruction, decoded. `other` is anything this server does not recognise. */
+export type ComputeBudgetInstruction =
+  | { kind: 'unitLimit'; units: number }
+  | { kind: 'unitPrice'; microLamports: bigint }
+  | { kind: 'loadedDataLimit'; bytes: number }
+  | { kind: 'heapFrame'; bytes: number }
+  | { kind: 'other' }
+
+export function encodeSetComputeUnitLimit(units: number): Uint8Array {
+  const out = new Uint8Array(5)
+  out[0] = 2
+  new DataView(out.buffer).setUint32(1, units, true)
+  return out
+}
+
+export function encodeSetComputeUnitPrice(microLamports: number | bigint): Uint8Array {
+  const out = new Uint8Array(9)
+  out[0] = 3
+  new DataView(out.buffer).setBigUint64(1, BigInt(microLamports), true)
+  return out
+}
+
+export function decodeComputeBudget(data: Uint8Array): ComputeBudgetInstruction {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength)
+  if (data.length === 5 && data[0] === 1) return { kind: 'heapFrame', bytes: view.getUint32(1, true) }
+  if (data.length === 5 && data[0] === 2) return { kind: 'unitLimit', units: view.getUint32(1, true) }
+  if (data.length === 9 && data[0] === 3) return { kind: 'unitPrice', microLamports: view.getBigUint64(1, true) }
+  if (data.length === 5 && data[0] === 4) return { kind: 'loadedDataLimit', bytes: view.getUint32(1, true) }
+  return { kind: 'other' }
+}
+
 /**
  * Builds the message of a legacy transaction with one Memo instruction, signed
  * by `signer` and paid for by `feePayer` (they may be the same key).
+ *
+ * With `computeBudget`, SetComputeUnitLimit and SetComputeUnitPrice come first and the Memo last.
+ * Wallets that add priority fees leave a transaction alone when it already carries them.
  */
-export function buildMemoMessage(params: { feePayer: string; signer: string; memo: string; recentBlockhash: string }): Uint8Array {
+export function buildMemoMessage(params: {
+  feePayer: string
+  signer: string
+  memo: string
+  recentBlockhash: string
+  computeBudget?: { unitLimit: number; microLamports: number | bigint }
+}): Uint8Array {
   const feePayer = decodeBase58(params.feePayer)
   const signer = decodeBase58(params.signer)
   const program = decodeBase58(MEMO_PROGRAM)
@@ -480,25 +522,95 @@ export function buildMemoMessage(params: { feePayer: string; signer: string; mem
   if (feePayer.length !== 32 || signer.length !== 32 || blockhash.length !== 32) throw new Error('Invalid key length')
   const data = new TextEncoder().encode(params.memo)
   const sponsored = !bytesEqual(feePayer, signer)
+  const budget = params.computeBudget
 
   // Account order: writable signers, readonly signers, writable non-signers, readonly non-signers.
-  const keys = sponsored ? [feePayer, signer, program] : [feePayer, program]
-  const header = sponsored ? new Uint8Array([2, 1, 1]) : new Uint8Array([1, 0, 1])
+  const signers = sponsored ? [feePayer, signer] : [feePayer]
+  const programs = budget ? [decodeBase58(COMPUTE_BUDGET_PROGRAM), program] : [program]
+  const keys = [...signers, ...programs]
+  const header = new Uint8Array([signers.length, sponsored ? 1 : 0, programs.length])
   const signerIndex = sponsored ? 1 : 0
-  const programIndex = keys.length - 1
+  const memoIndex = keys.length - 1
 
-  return concatBytes(
-    header,
-    compactU16(keys.length),
-    ...keys,
-    blockhash,
-    compactU16(1),
-    new Uint8Array([programIndex]),
-    compactU16(1),
-    new Uint8Array([signerIndex]),
-    compactU16(data.length),
-    data,
-  )
+  const instructions: Uint8Array[] = []
+  if (budget) {
+    const budgetIndex = signers.length
+    for (const ixData of [encodeSetComputeUnitLimit(budget.unitLimit), encodeSetComputeUnitPrice(budget.microLamports)]) {
+      instructions.push(concatBytes(new Uint8Array([budgetIndex]), compactU16(0), compactU16(ixData.length), ixData))
+    }
+  }
+  instructions.push(concatBytes(new Uint8Array([memoIndex]), compactU16(1), new Uint8Array([signerIndex]), compactU16(data.length), data))
+
+  return concatBytes(header, compactU16(keys.length), ...keys, blockhash, compactU16(instructions.length), ...instructions)
+}
+
+export interface CompiledInstruction {
+  programIdIndex: number
+  accounts: number[]
+  data: Uint8Array
+}
+
+export interface ParsedMessage {
+  version: 'legacy' | 0
+  numRequiredSignatures: number
+  numReadonlySigned: number
+  numReadonlyUnsigned: number
+  /** Base58, in message order. The fee payer is always first. */
+  accountKeys: string[]
+  recentBlockhash: string
+  instructions: CompiledInstruction[]
+}
+
+/**
+ * Parses a legacy or v0 transaction message. A v0 message must not use address lookup tables:
+ * every account has to be visible in the message itself. Throws on anything malformed,
+ * including trailing bytes and out-of-range indexes.
+ */
+export function parseMessage(message: Uint8Array): ParsedMessage {
+  let cursor = 0
+  const take = (n: number): Uint8Array => {
+    if (cursor + n > message.length) throw new Error('Truncated message')
+    const out = message.slice(cursor, cursor + n)
+    cursor += n
+    return out
+  }
+  const short = (): number => {
+    const { value, next } = readCompactU16(message, cursor)
+    cursor = next
+    return value
+  }
+  let version: 'legacy' | 0 = 'legacy'
+  if (message.length > 0 && (message[0] & 0x80) !== 0) {
+    if ((message[0] & 0x7f) !== 0) throw new Error('Unsupported message version')
+    version = 0
+    cursor = 1
+  }
+  const [numRequiredSignatures, numReadonlySigned, numReadonlyUnsigned] = take(3)
+  const keyCount = short()
+  const accountKeys: string[] = []
+  for (let i = 0; i < keyCount; i++) accountKeys.push(encodeBase58(take(32)))
+  if (numRequiredSignatures === 0 || numRequiredSignatures > keyCount || numReadonlySigned >= numRequiredSignatures || numRequiredSignatures + numReadonlyUnsigned > keyCount) {
+    throw new Error('Invalid message header')
+  }
+  const recentBlockhash = encodeBase58(take(32))
+  const instructionCount = short()
+  const instructions: CompiledInstruction[] = []
+  for (let i = 0; i < instructionCount; i++) {
+    const [programIdIndex] = take(1)
+    const accounts = [...take(short())]
+    const data = take(short())
+    if (programIdIndex >= keyCount || accounts.some((index) => index >= keyCount)) throw new Error('Account index out of range')
+    instructions.push({ programIdIndex, accounts, data })
+  }
+  if (version === 0 && short() !== 0) throw new Error('Address lookup tables are not supported')
+  if (cursor !== message.length) throw new Error('Trailing bytes after message')
+  return { version, numRequiredSignatures, numReadonlySigned, numReadonlyUnsigned, accountKeys, recentBlockhash, instructions }
+}
+
+/** Whether the account at `index` is writable under the message header. */
+export function isWritableAccount(message: ParsedMessage, index: number): boolean {
+  if (index < message.numRequiredSignatures) return index < message.numRequiredSignatures - message.numReadonlySigned
+  return index < message.accountKeys.length - message.numReadonlyUnsigned
 }
 
 /** Wire format: compact-u16 signature count, 64-byte signatures, then the message. */
@@ -567,4 +679,65 @@ export async function hmacSha256(secret: string, message: Uint8Array | string): 
 
 export function explorerTxUrl(signature: string, cluster: 'mainnet' | 'devnet'): string {
   return `https://explorer.solana.com/tx/${signature}${cluster === 'devnet' ? '?cluster=devnet' : ''}`
+}
+
+// ── Program-derived addresses ────────────────────────────────────────────────
+
+const ED25519_P = 2n ** 255n - 19n
+const ED25519_D = (-121665n * modPow(121666n, ED25519_P - 2n, ED25519_P)) % ED25519_P
+
+function mod(a: bigint, m: bigint): bigint {
+  const r = a % m
+  return r < 0n ? r + m : r
+}
+
+function modPow(base: bigint, exponent: bigint, m: bigint): bigint {
+  let result = 1n
+  let b = mod(base, m)
+  let e = exponent
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % m
+    b = (b * b) % m
+    e >>= 1n
+  }
+  return result
+}
+
+/** True when 32 bytes decompress to a point on the ed25519 curve (as curve25519-dalek decides it). */
+export function isOnEd25519Curve(bytes: Uint8Array): boolean {
+  if (bytes.length !== 32) return false
+  let y = 0n
+  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i] & 0x7f : bytes[i])
+  y = mod(y, ED25519_P)
+  const y2 = (y * y) % ED25519_P
+  const u = mod(y2 - 1n, ED25519_P)
+  const v = mod(ED25519_D * y2 + 1n, ED25519_P)
+  // x = u v^3 (u v^7)^((p-5)/8); a square root of u/v exists iff v x^2 is u or -u.
+  const v3 = (v * v * v) % ED25519_P
+  const v7 = (v3 * v3 * v) % ED25519_P
+  const x = (((u * v3) % ED25519_P) * modPow(u * v7, (ED25519_P - 5n) / 8n, ED25519_P)) % ED25519_P
+  const vx2 = (v * ((x * x) % ED25519_P)) % ED25519_P
+  // When v x^2 = -u the root is x * sqrt(-1); either way one exists.
+  return vx2 === u || vx2 === mod(-u, ED25519_P)
+}
+
+export async function sha256(data: Uint8Array): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', ab(data)))
+}
+
+/** A seed is bytes, or a string taken as UTF-8. Up to 16 seeds of at most 32 bytes each. */
+export type PdaSeed = Uint8Array | string
+
+/** Solana's `find_program_address`: the first bump from 255 down whose address is off the curve. */
+export async function findProgramAddress(seeds: PdaSeed[], programId: string): Promise<{ address: string; bump: number }> {
+  const encoded = seeds.map((seed) => (typeof seed === 'string' ? new TextEncoder().encode(seed) : seed))
+  if (encoded.length > 15 || encoded.some((seed) => seed.length > 32)) throw new Error('Invalid PDA seeds')
+  const program = decodeBase58(programId)
+  if (program.length !== 32) throw new Error('Invalid program id')
+  const marker = new TextEncoder().encode('ProgramDerivedAddress')
+  for (let bump = 255; bump >= 0; bump--) {
+    const hash = await sha256(concatBytes(...encoded, new Uint8Array([bump]), program, marker))
+    if (!isOnEd25519Curve(hash)) return { address: encodeBase58(hash), bump }
+  }
+  throw new Error('No viable PDA bump')
 }

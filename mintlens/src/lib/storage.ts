@@ -45,6 +45,10 @@ export interface StampRecord {
   explorerUrl: string
   sponsored: boolean
   at: number
+  /** The wallet that signed the stamp. Missing on stamps recorded before it was kept. */
+  wallet?: string
+  /** The exact memo written on-chain. Missing on stamps recorded before it was kept. */
+  memo?: string
 }
 
 export interface SessionRecord {
@@ -64,7 +68,8 @@ export const $apiBaseOverride = persistentAtom<string>('api-base.v1', '')
 export const $alertCursor = persistentAtom<string>('alert-cursor.v1', '')
 /** Wallet whose alerts the background task should poll. */
 export const $alertWallet = persistentAtom<string>('alert-wallet.v1', '')
-export const $onboarded = persistentAtom<boolean>('onboarded.v1', false)
+/** The wallet account last connected, to notice when the wallet hands MintLens a different one. */
+export const $lastWallet = persistentAtom<string>('last-wallet.v1', '')
 
 export function recordScan(scan: Omit<ScanRecord, 'at'>): void {
   const rest = $history.get().filter((item) => item.mint !== scan.mint)
@@ -91,9 +96,25 @@ export function getSession(wallet: string | null | undefined): SessionRecord | n
   return Date.parse(session.expiresAt) - 60_000 > Date.now() ? session : null
 }
 
+/** The wallet whose session the API stopped accepting, so screens can say why it is signed out. */
+export const $endedSession = atom<string>('')
+
 export function saveSession(wallet: string, session: SessionRecord): void {
   $sessions.set({ ...$sessions.get(), [wallet]: session })
   $alertWallet.set(wallet)
+  if ($endedSession.get() === wallet) $endedSession.set('')
+}
+
+/**
+ * Forgets a session token the API turned away (401), so every screen shows the same signed-out
+ * state instead of one saying "Signed in" while another says the session expired.
+ */
+export function forgetToken(token: string): void {
+  const sessions = $sessions.get()
+  const wallet = Object.keys(sessions).find((key) => sessions[key].token === token)
+  if (!wallet) return
+  dropSession(wallet)
+  $endedSession.set(wallet)
 }
 
 export function dropSession(wallet: string): void {

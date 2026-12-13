@@ -1,10 +1,10 @@
 import type { AlertCheckResponse, AlertEvent, AlertRule, AlertType, AlertsResponse, RiskVerdict, XRayResponse } from './contract.ts'
 import { recall, remember, type Ctx } from './ctx.ts'
 import { VERDICT_RANK } from './scoring.ts'
+import { seekerAlertLimit } from './seeker.ts'
 import { SKR_MINT, isSolanaAddress } from './solana.ts'
 import { getStore, type Store } from './store.ts'
 import { HttpError, fmtPrice, fmtUsd, num, randomId, round } from './util.ts'
-import { fetchSkrBalance } from './wallet.ts'
 import { recentXRay } from './xray.ts'
 
 /*
@@ -515,13 +515,12 @@ async function settleWallet(store: Store, wallet: string, rules: AlertRule[], re
 // ── API ──────────────────────────────────────────────────────────────────────
 
 /**
- * Holding SKR raises the watchdog limit — a small, real utility for the Seeker token.
- * Throws a 503 when the balance cannot be read: an RPC outage must never look like "no SKR".
+ * The Seeker tier raises the watchdog limit: a Seeker Genesis Token, or enough SKR, both checked on
+ * the server for the signed-in wallet (see seeker.ts).
+ * Throws a 503 when neither can be read: an RPC outage must never look like "no perk".
  */
 export async function alertLimit(ctx: Ctx, wallet: string): Promise<number> {
-  const min = Number(ctx.env.SKR_PERK_MIN_BALANCE)
-  const threshold = Number.isFinite(min) && min > 0 ? min : 100
-  const limit = (await fetchSkrBalance(ctx, wallet)) >= threshold ? SKR_ALERT_LIMIT : FREE_ALERT_LIMIT
+  const limit = (await seekerAlertLimit(ctx, wallet)) >= SKR_ALERT_LIMIT ? SKR_ALERT_LIMIT : FREE_ALERT_LIMIT
   remember(`alert-limit:${wallet}`, limit, 24 * 3_600_000)
   return limit
 }
@@ -567,7 +566,7 @@ export async function createAlert(ctx: Ctx, wallet: string, body: { mint?: unkno
   // The free allowance needs no chain read. Past it, an unreadable SKR balance is a 503, never a false "limit reached".
   const limit = rules.length < FREE_ALERT_LIMIT ? FREE_ALERT_LIMIT : await alertLimit(ctx, wallet)
   if (rules.length >= limit) {
-    throw new HttpError(409, limit === FREE_ALERT_LIMIT ? `Free limit of ${FREE_ALERT_LIMIT} watchdogs reached. Hold SKR to unlock ${SKR_ALERT_LIMIT}.` : `Limit of ${limit} watchdogs reached.`, 'alert_limit')
+    throw new HttpError(409, limit === FREE_ALERT_LIMIT ? `Free limit of ${FREE_ALERT_LIMIT} watchdogs reached. Hold SKR or a Seeker Genesis Token to unlock ${SKR_ALERT_LIMIT}.` : `Limit of ${limit} watchdogs reached.`, 'alert_limit')
   }
   if (rules.some((rule) => rule.mint === mint && rule.type === type && rule.threshold === threshold)) {
     throw new HttpError(409, 'This watchdog already exists', 'duplicate_alert')

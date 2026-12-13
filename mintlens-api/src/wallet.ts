@@ -1,7 +1,7 @@
 import { ATTRIBUTION, type HoldingFlag, type SourceState, type WalletAuditResponse, type WalletHolding, type WalletPnlToken } from './contract.ts'
 import { memo, type Ctx } from './ctx.ts'
 import { cleanImage } from './pools.ts'
-import { SKR_MINT, WRAPPED_SOL_MINT, fetchWalletTokens, isSolanaAddress, rpcCall } from './solana.ts'
+import { SKR_MINT, USDC_MINT, WRAPPED_SOL_MINT, fetchWalletTokens, isSolanaAddress, rpcCall } from './solana.ts'
 import { stateOf, type UpstreamResult } from './upstream.ts'
 import { HttpError, addressFromId, num, round, shortAddress, withDeadline } from './util.ts'
 
@@ -9,8 +9,33 @@ type Json = Record<string, any>
 
 const NET = '/onchain/networks/solana'
 const FAILED: UpstreamResult<Json> = { ok: false, state: 'unavailable', status: 0 }
-const MAX_PRICED_TOKENS = 60
+/** Mints one audit prices on the Solana RPC path, SOL included: two multi-token calls of 30. */
+const MAX_PRICED_MINTS = 60
 const MULTI_CHUNK = 30
+
+/**
+ * Priced before anything else in the wallet, whatever the raw balance: raw units favour dust and meme
+ * coins (a million of a meme coin outranks 5,000 USDC), and these are where a wallet's value usually sits.
+ */
+export const PRICE_FIRST_MINTS: readonly string[] = [
+  SKR_MINT,
+  USDC_MINT,
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
+  '2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo', // PYUSD
+  'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN', // JUP
+  'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn', // JitoSOL
+  'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So', // mSOL
+  'jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v', // JupSOL
+  'bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1', // bSOL
+  '5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm', // INF
+  'cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij', // cbBTC
+  '3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh', // WBTC (Wormhole)
+  '7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs', // WETH (Wormhole)
+  'jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL', // JTO
+  'HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3', // PYTH
+  '4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R', // RAY
+]
+const PRICE_FIRST_RANK = new Map(PRICE_FIRST_MINTS.map((mint, index) => [mint, index]))
 const ARTWORK_DEADLINE_MS = 2500
 const PNL_DEADLINE_MS = 8000
 
@@ -133,12 +158,12 @@ async function fromRpc(ctx: Ctx, wallet: string): Promise<WalletAuditResponse> {
   const onchain = await memo(`wallet:${wallet}`, 30_000, () => fetchWalletTokens(ctx.env, ctx.fetchFn, wallet), (v) => v !== null)
   if (!onchain) throw new HttpError(503, 'Solana RPC is temporarily unavailable. Try again shortly.', 'rpc_unavailable')
 
-  const tokens = [...onchain.tokens].sort((a, b) => b.balance - a.balance)
-  // Always price SKR and SOL; fill the remaining slots with the largest raw balances.
-  const priority = tokens.filter((t) => t.mint === SKR_MINT)
-  const rest = tokens.filter((t) => t.mint !== SKR_MINT)
-  const selected = [...priority, ...rest].slice(0, MAX_PRICED_TOKENS)
-  const mints = [...new Set([WRAPPED_SOL_MINT, ...selected.map((t) => t.mint)])]
+  const unranked = PRICE_FIRST_MINTS.length
+  const tokens = [...onchain.tokens].sort((a, b) => (PRICE_FIRST_RANK.get(a.mint) ?? unranked) - (PRICE_FIRST_RANK.get(b.mint) ?? unranked) || b.balance - a.balance)
+  // SOL, then the majors this wallet holds, then the largest raw balances. Whatever does not fit is still
+  // listed (unpriced), so the holdings count stays true.
+  const mints = [...new Set([WRAPPED_SOL_MINT, ...tokens.map((t) => t.mint)])].slice(0, MAX_PRICED_MINTS)
+  const looked = new Set(mints)
 
   const chunks: string[][] = []
   for (let k = 0; k < mints.length; k += MULTI_CHUNK) chunks.push(mints.slice(k, k + MULTI_CHUNK))
@@ -184,14 +209,14 @@ async function fromRpc(ctx: Ctx, wallet: string): Promise<WalletAuditResponse> {
       }),
     )
   }
-  for (const token of selected) {
+  for (const token of tokens) {
     const a = info.get(token.mint)
     const price = num(a?.price_usd)
     holdings.push(
       holdingOf({
         mint: token.mint,
         symbol: String(a?.symbol ?? '').trim() || shortAddress(token.mint),
-        name: String(a?.name ?? '').trim() || 'Unknown token',
+        name: String(a?.name ?? '').trim() || (looked.has(token.mint) ? 'Unknown token' : 'Not priced: past the audit limit'),
         imageUrl: cleanImage(a?.image_url),
         isNative: false,
         balance: token.balance,

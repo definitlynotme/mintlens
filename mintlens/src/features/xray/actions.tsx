@@ -2,6 +2,7 @@ import Ionicons from '@expo/vector-icons/Ionicons'
 import { useQueryClient } from '@tanstack/react-query'
 import { LinearGradient } from 'expo-linear-gradient'
 import * as Linking from 'expo-linking'
+import { useRouter } from 'expo-router'
 import * as Sharing from 'expo-sharing'
 import { useRef, useState, type ComponentRef } from 'react'
 import { Pressable, Share, StyleSheet, View } from 'react-native'
@@ -12,16 +13,23 @@ import { TokenAvatar } from '@/components/token-avatar'
 import { Button, Chip, Notice, Tag, Txt, type IconName } from '@/components/ui'
 import { VerdictGauge } from '@/components/verdict'
 import { useAppCluster } from '@/features/cluster/data-access/cluster-provider'
+import { $seekerConnectFailure } from '@/features/wallet/data-access/seeker-connect'
 import { useWalletSession } from '@/features/wallet/data-access/use-wallet-session'
-import { executeStamp, InsufficientSolError, type StampCluster } from '@/features/wallet/util/execute-stamp'
-import { api } from '@/lib/api/client'
-import type { AlertType, XRayResponse } from '@/lib/api/contract'
+import {
+  executeStamp,
+  InsufficientSolError,
+  memoPreview,
+  StampSponsorshipError,
+  type StampCluster,
+} from '@/features/wallet/util/execute-stamp'
+import { api, ApiError } from '@/lib/api/client'
+import { ATTRIBUTION, type AlertType, type XRayResponse } from '@/lib/api/contract'
 import { useHealth } from '@/lib/api/hooks'
-import { describeError, isUserCancel } from '@/lib/errors'
+import { describeError, isUserCancel, type Problem } from '@/lib/errors'
 import { fmtCount, fmtPrice, fmtShare, fmtUsd, shortAddress } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
 import { requestNotifications } from '@/lib/notifications'
-import { useNotify } from '@/lib/notify'
+import { APP_SETTINGS_LABEL, openAppSettings, useNotify } from '@/lib/notify'
 import type { StampRecord } from '@/lib/storage'
 import { alpha, colors, font, radius, severityColor, space, verdictColor, verdictLabel } from '@/lib/theme'
 
@@ -108,6 +116,7 @@ function ruleOptions(xray: XRayResponse): RuleOption[] {
 }
 
 export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; visible: boolean; xray: XRayResponse }) {
+  const router = useRouter()
   const session = useWalletSession()
   const notify = useNotify()
   const queryClient = useQueryClient()
@@ -115,7 +124,9 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
   const [type, setType] = useState<AlertType>('VERDICT_WORSENS')
   const [presetIndex, setPresetIndex] = useState(1)
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<Problem | null>(null)
+  // The API's answer when this exact watchdog exists, or the line is already crossed (with today's value).
+  const [answer, setAnswer] = useState<{ message: string; exists: boolean } | null>(null)
 
   const selected = options.find((option) => option.type === type) ?? options[0]
   const preset = selected.presets[Math.min(presetIndex, selected.presets.length - 1)]
@@ -123,17 +134,39 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
   async function create() {
     setBusy(true)
     setError(null)
+    setAnswer(null)
     try {
       const token = await session.ensureToken()
-      await api.createAlert(token, { mint: xray.mint, type: selected.type, threshold: preset?.value ?? 0 })
+      try {
+        await api.createAlert(token, { mint: xray.mint, type: selected.type, threshold: preset?.value ?? 0 })
+      } catch (failure) {
+        // Not failures: the watchdog already exists (perhaps armed by a resent request whose first answer was
+        // lost), or the condition holds already. Said here, in the API's words, so another line can be picked.
+        if (
+          failure instanceof ApiError &&
+          (failure.code === 'duplicate_alert' || failure.code === 'condition_already_met')
+        ) {
+          haptic.warning()
+          const exists = failure.code === 'duplicate_alert'
+          setAnswer({ message: failure.message, exists })
+          if (exists) void queryClient.invalidateQueries({ queryKey: ['alerts'] })
+          return
+        }
+        throw failure
+      }
       const allowed = await requestNotifications()
       await queryClient.invalidateQueries({ queryKey: ['alerts'] })
       onClose()
       if (allowed) notify.success('Watchdog armed', `${xray.token.symbol}: ${selected.title.toLowerCase()}`)
       else notify.warning('Watchdog armed, notifications off', 'Allow notifications for MintLens to be alerted.')
     } catch (failure) {
+      if (!session.isConnected && failure != null && $seekerConnectFailure.get() === failure) {
+        onClose()
+        router.push('/me')
+        return
+      }
       if (!isUserCancel(failure)) haptic.error()
-      setError(describeError(failure).message)
+      setError(describeError(failure))
     } finally {
       setBusy(false)
     }
@@ -156,6 +189,7 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
                 haptic.tap()
                 setType(option.type)
                 setPresetIndex(1)
+                setAnswer(null)
               }}
               style={[styles.rule, active && styles.ruleActive]}
             >
@@ -182,14 +216,32 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
             <Chip
               key={option.label}
               label={option.label}
-              onPress={() => setPresetIndex(index)}
+              onPress={() => {
+                setPresetIndex(index)
+                setAnswer(null)
+              }}
               selected={preset === option}
             />
           ))}
         </View>
       ) : null}
 
-      {error ? <Notice icon="alert-circle" message={error} tone={colors.danger} /> : null}
+      {answer ? (
+        <Notice
+          icon={answer.exists ? 'checkmark-circle' : 'information-circle'}
+          message={answer.message}
+          tone={answer.exists ? colors.mint : colors.caution}
+        />
+      ) : null}
+      {error ? (
+        <Notice
+          actionLabel={error.batterySettings ? APP_SETTINGS_LABEL : undefined}
+          icon="alert-circle"
+          message={error.message}
+          onAction={openAppSettings}
+          tone={colors.danger}
+        />
+      ) : null}
 
       <Button
         full
@@ -215,39 +267,70 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
 /* ---------------------------------------------------------------- stamp */
 
 export function StampSheet({ onClose, visible, xray }: { onClose: () => void; visible: boolean; xray: XRayResponse }) {
+  const router = useRouter()
   const session = useWalletSession()
-  const { client, cluster } = useAppCluster()
+  const { client, cluster, setCluster } = useAppCluster()
   const health = useHealth()
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<Problem | null>(null)
   const [needsSol, setNeedsSol] = useState(false)
+  // The relayer turned this wallet down when the stamp was prepared (daily quota, unfunded relayer).
+  const [relayerDeclined, setRelayerDeclined] = useState(false)
   const [done, setDone] = useState<StampRecord | null>(null)
-
   const stampCluster: StampCluster = cluster.id === 'solana:mainnet' ? 'mainnet' : 'devnet'
-  const sponsored = stampCluster === 'devnet' && health.data?.features.sponsoredStamps === true
+  const sponsorCluster: StampCluster = health.data?.features.stampCluster ?? 'devnet'
+  // Missing health data must never make a free stamp a paid one.
+  const sponsored = health.data?.features.sponsoredStamps !== false && !relayerDeclined
+  const landsOn: StampCluster = sponsored ? sponsorCluster : stampCluster
+  const switchRequired = landsOn !== stampCluster
+
+  function switchNetwork(target: StampCluster) {
+    haptic.tap()
+    setError(null)
+    setNeedsSol(false)
+    setRelayerDeclined(false)
+    setCluster(target === 'devnet' ? 'solana:devnet' : 'solana:mainnet')
+  }
   const tone = verdictColor(xray.risk.verdict)
 
   async function stamp() {
+    if (busy || switchRequired) return
     setBusy(true)
     setError(null)
     setNeedsSol(false)
     try {
       const walletAddress = session.address ?? (await session.connect()).address
-      const record = await executeStamp({ client, cluster: stampCluster, wallet: session.wallet, walletAddress, xray })
+      const record = await executeStamp({
+        client,
+        cluster: stampCluster,
+        getWallet: session.freshWallet,
+        sponsorCluster,
+        selfPay: !sponsored,
+        walletAddress,
+        xray,
+      })
       haptic.success()
       setDone(record)
     } catch (failure) {
+      if (!session.isConnected && failure != null && $seekerConnectFailure.get() === failure) {
+        close()
+        router.push('/me')
+        return
+      }
       if (failure instanceof InsufficientSolError) setNeedsSol(true)
+      if (failure instanceof StampSponsorshipError) setRelayerDeclined(true)
       if (!isUserCancel(failure)) haptic.error()
-      setError(describeError(failure).message)
+      setError(describeError(failure))
     } finally {
       setBusy(false)
     }
   }
 
   function close() {
+    setRelayerDeclined(false)
     setDone(null)
     setError(null)
+    setNeedsSol(false)
     onClose()
   }
 
@@ -268,6 +351,11 @@ export function StampSheet({ onClose, visible, xray }: { onClose: () => void; vi
               {done.sponsored ? ' · fee paid by the MintLens relayer' : ''}
             </Txt>
             <Txt variant="mono">{shortAddress(done.signature, 10)}</Txt>
+            {done.memo ? (
+              <Txt color={colors.textSecondary} style={{ textAlign: 'center' }} variant="caption">
+                {done.memo}
+              </Txt>
+            ) : null}
           </View>
           <Button
             full
@@ -281,15 +369,18 @@ export function StampSheet({ onClose, visible, xray }: { onClose: () => void; vi
       ) : (
         <>
           <View style={styles.memo}>
-            <Txt variant="label">Memo your wallet will sign</Txt>
+            <Txt variant="label">Memo preview</Txt>
             <Txt style={{ marginTop: 6 }} variant="mono">
-              MintLens X-Ray | {xray.token.symbol} {shortAddress(xray.mint, 6)} | {verdictLabel(xray.risk.verdict)}{' '}
-              {xray.risk.score}/100 | {xray.fetchedAt.slice(0, 16)}Z
+              {memoPreview(xray)}
+            </Txt>
+            <Txt style={{ marginTop: 6 }} variant="caption">
+              MintLens writes the final memo from its latest scan when you sign, so the verdict and time can be newer.
+              The receipt shows exactly what was written.
             </Txt>
           </View>
           <View style={styles.wrap}>
             <Tag color={tone} icon="shield-half" label={`${verdictLabel(xray.risk.verdict)} · ${xray.risk.score}`} />
-            <Tag color={colors.cyan} icon="git-branch" label={stampCluster === 'mainnet' ? 'Mainnet' : 'Devnet'} />
+            <Tag color={colors.cyan} icon="git-branch" label={landsOn === 'mainnet' ? 'Mainnet' : 'Devnet'} />
             <Tag
               color={sponsored ? colors.mint : colors.textSecondary}
               icon="flash"
@@ -298,10 +389,40 @@ export function StampSheet({ onClose, visible, xray }: { onClose: () => void; vi
           </View>
           <Txt variant="small">
             {sponsored
-              ? 'Your wallet only signs. The MintLens relayer pays the fee and broadcasts, so this works with an empty wallet.'
-              : `Your wallet signs and sends a Memo transaction on ${stampCluster}. Switch network in Me → Settings.`}
+              ? 'MintLens pays the fee and sends the Memo. Your wallet only signs.'
+              : 'Your wallet signs and sends the Memo and pays the network fee.'}
           </Txt>
-          {error ? <Notice icon="alert-circle" message={error} tone={colors.danger} /> : null}
+          {landsOn === 'devnet' ? (
+            <Txt variant="small">
+              In Phantom, open Settings → Developer Settings, turn on Testnet Mode and select Solana Devnet. Turn it off
+              when returning to mainnet.
+            </Txt>
+          ) : null}
+          {switchRequired ? (
+            <Notice
+              icon="git-branch"
+              message={'Switch MintLens to ' + landsOn + ' and reconnect your wallet on the same network.'}
+              tone={colors.info}
+            />
+          ) : null}
+          {error ? (
+            <Notice
+              actionLabel={error.batterySettings ? APP_SETTINGS_LABEL : undefined}
+              icon="alert-circle"
+              message={error.message}
+              onAction={openAppSettings}
+              tone={colors.danger}
+            />
+          ) : null}
+          {needsSol && stampCluster === 'mainnet' ? (
+            <Button
+              full
+              icon="git-branch"
+              label="Switch to devnet"
+              onPress={() => switchNetwork('devnet')}
+              variant="secondary"
+            />
+          ) : null}
           {needsSol && stampCluster === 'devnet' ? (
             <Button
               full
@@ -313,10 +434,18 @@ export function StampSheet({ onClose, visible, xray }: { onClose: () => void; vi
           ) : null}
           <Button
             full
-            icon="finger-print"
-            label={session.isConnected ? 'Sign with wallet' : 'Connect wallet & sign'}
+            icon={switchRequired ? 'git-branch' : 'finger-print'}
+            label={
+              switchRequired
+                ? 'Switch to ' + landsOn
+                : !sponsored
+                  ? 'Pay fee on ' + stampCluster
+                  : session.isConnected
+                    ? 'Sign with wallet'
+                    : 'Connect wallet & sign'
+            }
             loading={busy}
-            onPress={stamp}
+            onPress={switchRequired ? () => switchNetwork(landsOn) : stamp}
             size="lg"
           />
         </>
@@ -401,10 +530,11 @@ function VerdictCard({ xray }: { xray: XRayResponse }) {
         </View>
       </View>
 
-      <Txt color={colors.textMuted} style={{ textAlign: 'center', marginTop: space.md }} variant="caption">
+      {/* Credit on the image itself, readable after a chat app compresses it. */}
+      <Txt color={colors.textSecondary} style={styles.shareCredit} variant="small">
         Data provided by CoinGecko · On-chain data provided by GeckoTerminal
       </Txt>
-      <Txt color={colors.textFaint} style={{ textAlign: 'center' }} variant="caption">
+      <Txt color={colors.textMuted} style={{ textAlign: 'center' }} variant="caption">
         Not financial advice. A risk screen, not a guarantee.
       </Txt>
     </LinearGradient>
@@ -416,7 +546,13 @@ export function ShareSheet({ onClose, visible, xray }: { onClose: () => void; vi
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const summary = `${xray.token.symbol} — ${verdictLabel(xray.risk.verdict)} ${xray.risk.score}/100 on MintLens X-Ray.\n${xray.risk.headline}: ${xray.risk.summary}\n${xray.mint}\nData provided by CoinGecko · On-chain data provided by GeckoTerminal`
+  const summary = [
+    `${xray.token.symbol} — ${verdictLabel(xray.risk.verdict)} ${xray.risk.score}/100 on MintLens X-Ray.`,
+    `${xray.risk.headline}: ${xray.risk.summary}`,
+    xray.mint,
+    `${ATTRIBUTION.coingecko.label}: ${ATTRIBUTION.coingecko.url}`,
+    `${ATTRIBUTION.geckoterminal.label}: ${ATTRIBUTION.geckoterminal.url}`,
+  ].join('\n')
 
   async function shareImage() {
     setBusy(true)
@@ -458,10 +594,25 @@ export function ShareSheet({ onClose, visible, xray }: { onClose: () => void; vi
 
 /* ------------------------------------------------------------ action bar */
 
-function BarButton({ icon, label, onPress }: { icon: IconName; label: string; onPress: () => void }) {
+function BarButton({
+  accessibilityLabel,
+  active = false,
+  badge,
+  icon,
+  label,
+  onPress,
+}: {
+  accessibilityLabel?: string
+  /** Lit up in mint: the action is already in effect for this token. */
+  active?: boolean
+  badge?: number
+  icon: IconName
+  label: string
+  onPress: () => void
+}) {
   return (
     <Pressable
-      accessibilityLabel={label}
+      accessibilityLabel={accessibilityLabel ?? label}
       accessibilityRole="button"
       onPress={() => {
         haptic.tap()
@@ -469,8 +620,21 @@ function BarButton({ icon, label, onPress }: { icon: IconName; label: string; on
       }}
       style={({ pressed }) => [styles.barButton, pressed && { opacity: 0.65 }]}
     >
-      <Ionicons color={colors.text} name={icon} size={20} />
-      <Txt color={colors.textSecondary} style={{ fontSize: 10.5, lineHeight: 13 }} variant="caption">
+      <View>
+        <Ionicons color={active ? colors.mint : colors.text} name={icon} size={20} />
+        {badge !== undefined ? (
+          <View style={styles.badge}>
+            <Txt color={colors.bg} style={styles.badgeLabel}>
+              {badge}
+            </Txt>
+          </View>
+        ) : null}
+      </View>
+      <Txt
+        color={active ? colors.mint : colors.textSecondary}
+        style={{ fontSize: 10.5, lineHeight: 13 }}
+        variant="caption"
+      >
         {label}
       </Txt>
     </Pressable>
@@ -483,6 +647,7 @@ export function ActionBar({
   onStamp,
   onSwap,
   onWatch,
+  watching,
   xray,
 }: {
   bottomInset: number
@@ -490,12 +655,26 @@ export function ActionBar({
   onStamp: () => void
   onSwap: () => void
   onWatch: () => void
+  /** Armed watchdogs the signed-in wallet already has on this token. */
+  watching: number
   xray: XRayResponse
 }) {
   const risky = xray.risk.verdict === 'DANGER'
   return (
     <View style={[styles.bar, { paddingBottom: Math.max(bottomInset, 10) }]}>
-      <BarButton icon="notifications-outline" label="Watch" onPress={onWatch} />
+      {/* Armed: a filled bell in mint, with the count once there is more than one. Tapping still adds a rule. */}
+      <BarButton
+        accessibilityLabel={
+          watching > 0
+            ? `Watching with ${watching} watchdog${watching === 1 ? '' : 's'}. Add another.`
+            : 'Watch this token'
+        }
+        active={watching > 0}
+        badge={watching > 1 ? watching : undefined}
+        icon={watching > 0 ? 'notifications' : 'notifications-outline'}
+        label={watching > 0 ? 'Watching' : 'Watch'}
+        onPress={onWatch}
+      />
       <BarButton icon="ribbon-outline" label="Stamp" onPress={onStamp} />
       <BarButton icon="share-social-outline" label="Share" onPress={onShare} />
       <Button
@@ -552,6 +731,7 @@ const styles = StyleSheet.create({
   findingDot: { width: 6, height: 6, borderRadius: 3, marginTop: 6 },
   shareStats: { flexDirection: 'row', gap: 8, marginTop: space.md },
   shareStat: { flex: 1, gap: 3, padding: 10, borderRadius: radius.sm, backgroundColor: alpha(colors.white, 0.04) },
+  shareCredit: { textAlign: 'center', marginTop: space.md, fontSize: 12.5, lineHeight: 17 },
   bar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -563,4 +743,17 @@ const styles = StyleSheet.create({
     borderTopColor: colors.border,
   },
   barButton: { width: 54, height: 46, alignItems: 'center', justifyContent: 'center', gap: 3 },
+  badge: {
+    position: 'absolute',
+    top: -5,
+    right: -9,
+    minWidth: 15,
+    height: 15,
+    paddingHorizontal: 3,
+    borderRadius: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.mint,
+  },
+  badgeLabel: { fontFamily: font.bold, fontSize: 9.5, lineHeight: 12 },
 })

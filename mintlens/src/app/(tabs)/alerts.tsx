@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import * as Linking from 'expo-linking'
 import { useFocusEffect, useRouter } from 'expo-router'
 import { useCallback, useState } from 'react'
-import { Pressable, RefreshControl, ScrollView, StyleSheet, Switch, View } from 'react-native'
+import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Switch, View } from 'react-native'
 
 import { AttributionLine } from '@/components/attribution'
 import { Screen, TabHeader } from '@/components/screen'
@@ -29,10 +29,10 @@ import { useAlerts } from '@/lib/api/hooks'
 import { describeError } from '@/lib/errors'
 import { fmtPrice, fmtShare, fmtUsd, timeAgo } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
-import { useTicker } from '@/lib/hooks'
-import { notificationsAllowed, pollAlerts, requestNotifications } from '@/lib/notifications'
+import { useScreenFocused, useTicker } from '@/lib/hooks'
+import { notificationsAllowed, notifyEvent, pollAlerts, requestNotifications } from '@/lib/notifications'
 import { useNotify } from '@/lib/notify'
-import { $history } from '@/lib/storage'
+import { $endedSession, $history } from '@/lib/storage'
 import { alpha, colors, space, verdictColor, verdictLabel } from '@/lib/theme'
 
 const RULE_ICON: Record<AlertRule['type'], IconName> = {
@@ -69,8 +69,8 @@ function describeValue(rule: AlertRule): string | null {
       return `now ${fmtPrice(rule.lastValue)}`
     case 'LIQUIDITY_DROP_PCT':
       // The API reports how far liquidity has moved from the level it was armed at, in percent.
-      if (rule.lastValue >= 0.1) return `down ${rule.lastValue.toFixed(1)}% so far`
-      if (rule.lastValue <= -0.1) return `up ${Math.abs(rule.lastValue).toFixed(1)}% since armed`
+      if (rule.lastValue >= 0.1) return `down ${fmtShare(rule.lastValue)} so far`
+      if (rule.lastValue <= -0.1) return `up ${fmtShare(Math.abs(rule.lastValue))} since armed`
       return 'holding steady'
     case 'TOP10_ABOVE_PCT':
     case 'SELL_PRESSURE_ABOVE_PCT':
@@ -131,11 +131,15 @@ export default function AlertsScreen() {
   const notify = useNotify()
   const queryClient = useQueryClient()
   const history = useStore($history)
-  const now = useTicker()
-  const alerts = useAlerts(session.token)
+  // Tabs stay mounted: polling and the clock pause while another tab is in front.
+  const focused = useScreenFocused()
+  const now = useTicker(30_000, focused)
+  const alerts = useAlerts(session.token, focused)
   const [busy, setBusy] = useState<'signin' | 'test' | 'check' | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [canNotify, setCanNotify] = useState(true)
+  // Switches flipped by the user whose save is still on its way: shown in their new position meanwhile.
+  const [flipping, setFlipping] = useState<Record<string, boolean>>({})
 
   useFocusEffect(
     useCallback(() => {
@@ -143,8 +147,20 @@ export default function AlertsScreen() {
     }, []),
   )
 
+  // Back from another tab: catch up at once if the list went stale meanwhile, rather than at the next poll.
+  const token = session.token
+  useFocusEffect(
+    useCallback(() => {
+      if (token) void queryClient.refetchQueries({ queryKey: ['alerts', token], stale: true }, { cancelRefetch: false })
+    }, [queryClient, token]),
+  )
+
   const data = alerts.data
-  const expired = alerts.error instanceof ApiError && alerts.error.isUnauthorized
+  // The API turned the session away: the client already dropped it, so Me shows "Not signed in" too.
+  const endedSession = useStore($endedSession)
+  const expired =
+    (alerts.error instanceof ApiError && alerts.error.isUnauthorized) ||
+    (endedSession !== '' && endedSession === session.address && !session.isSignedIn)
 
   function apply(next: AlertsResponse) {
     queryClient.setQueryData(['alerts', session.token], next)
@@ -153,7 +169,7 @@ export default function AlertsScreen() {
   async function signIn() {
     setBusy('signin')
     try {
-      if (!session.isConnected) await session.connect()
+      // Sign In With Solana authorizes and signs in one wallet prompt, connected or not.
       await session.signIn()
       setCanNotify(await requestNotifications())
       notify.success('Signed in', 'Your watchdogs are tied to this wallet.')
@@ -165,22 +181,46 @@ export default function AlertsScreen() {
   }
 
   async function toggle(rule: AlertRule) {
-    if (!session.token) return
+    if (!session.token || flipping[rule.id] !== undefined) return
+    const enabled = !rule.enabled
     haptic.tap()
+    // The switch moves at once; if the save fails it goes back to where the API says the rule is.
+    setFlipping((current) => ({ ...current, [rule.id]: enabled }))
     try {
-      apply(await api.updateAlert(session.token, rule.id, { enabled: !rule.enabled }))
+      apply(await api.updateAlert(session.token, rule.id, { enabled }))
     } catch (error) {
-      notify.failure(error)
+      notify.failure(error, enabled ? 'Could not turn the watchdog on' : 'Could not pause the watchdog')
+    } finally {
+      setFlipping((current) => {
+        const next = { ...current }
+        delete next[rule.id]
+        return next
+      })
     }
+  }
+
+  function confirmRemove(rule: AlertRule) {
+    if (!session.token) return
+    haptic.medium()
+    Alert.alert(
+      `Delete the ${rule.symbol} watchdog?`,
+      `${describeRule(rule)}. MintLens stops checking it, and it cannot be undone.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Delete', style: 'destructive', onPress: () => void remove(rule) },
+      ],
+      { cancelable: true },
+    )
   }
 
   async function remove(rule: AlertRule) {
     if (!session.token) return
-    haptic.medium()
     try {
       apply(await api.deleteAlert(session.token, rule.id))
     } catch (error) {
-      notify.failure(error)
+      // Already gone (a resent delete whose first answer was lost): show the list as it is now.
+      if (error instanceof ApiError && error.isNotFound) void alerts.refetch()
+      else notify.failure(error, 'Could not delete the watchdog')
     }
   }
 
@@ -195,10 +235,17 @@ export default function AlertsScreen() {
         return
       }
       const sent = await api.testAlert(session.token, data?.alerts[0]?.mint)
+      const test = sent.events[0]
+      if (!test) {
+        notify.warning('Test alert not confirmed', 'The MintLens API did not return the test event. Try again.')
+        return
+      }
       // Deliver it through the same path real alerts take.
       let delivered = await pollAlerts({ evaluate: false })
-      if (!delivered.some((event) => event.id === sent.events[0]?.id)) delivered = await pollAlerts({ evaluate: false })
-      await alerts.refetch()
+      if (!delivered.some((event) => event.id === test.id)) delivered = await pollAlerts({ evaluate: false })
+      // Not picked up (not readable yet, or a phone clock ahead of the server's): raise it here.
+      if (!delivered.some((event) => event.id === test.id)) await notifyEvent(test)
+      void alerts.refetch()
       notify.success('Test alert sent', 'Check your notifications and tap it to open the X-Ray.')
     } catch (error) {
       notify.failure(error, 'Could not send the test alert')
@@ -238,6 +285,9 @@ export default function AlertsScreen() {
   const watched = new Set((data?.alerts ?? []).map((rule) => rule.mint))
   const suggestions = history.filter((scan) => !watched.has(scan.mint)).slice(0, 6)
   const perk = data ? data.limit > 5 : false
+  // A rule that fired waits for its condition to clear before it can fire again: on, but not armed.
+  const live = (data?.alerts ?? []).filter((rule) => rule.enabled)
+  const fired = live.filter((rule) => rule.armed === false).length
 
   return (
     <Screen glow={colors.violet}>
@@ -300,7 +350,7 @@ export default function AlertsScreen() {
               <SectionHeader
                 hint={
                   data
-                    ? `${data.alerts.filter((rule) => rule.enabled).length} armed · checked by the MintLens API every few minutes`
+                    ? `${live.length - fired} armed${fired > 0 ? ` · ${fired} triggered` : ''} · checked by the MintLens API every few minutes`
                     : undefined
                 }
                 title="Your watchdogs"
@@ -321,52 +371,68 @@ export default function AlertsScreen() {
                   tone={colors.caution}
                 />
               ) : data && data.alerts.length > 0 ? (
-                data.alerts.map((rule, index) => (
-                  <View key={rule.id}>
-                    {index > 0 ? <Divider /> : null}
-                    <Pressable
-                      onLongPress={() => remove(rule)}
-                      onPress={() => openToken(rule.mint)}
-                      style={({ pressed }) => [styles.rule, pressed && { opacity: 0.7 }]}
-                    >
-                      <View>
-                        <TokenAvatar size={40} symbol={rule.symbol} uri={rule.imageUrl} />
-                        <View style={styles.ruleBadge}>
-                          <Ionicons color={colors.mint} name={RULE_ICON[rule.type]} size={11} />
+                data.alerts.map((rule, index) => {
+                  const on = flipping[rule.id] ?? rule.enabled
+                  const waiting = rule.enabled && rule.armed === false
+                  return (
+                    <View key={rule.id}>
+                      {index > 0 ? <Divider /> : null}
+                      <Pressable
+                        onLongPress={() => confirmRemove(rule)}
+                        onPress={() => openToken(rule.mint)}
+                        style={({ pressed }) => [styles.rule, pressed && { opacity: 0.7 }]}
+                      >
+                        <View>
+                          <TokenAvatar size={40} symbol={rule.symbol} uri={rule.imageUrl} />
+                          <View style={styles.ruleBadge}>
+                            <Ionicons
+                              color={waiting ? colors.caution : colors.mint}
+                              name={RULE_ICON[rule.type]}
+                              size={11}
+                            />
+                          </View>
                         </View>
-                      </View>
-                      <View style={{ flex: 1, minWidth: 0 }}>
-                        <Txt numberOfLines={1} variant="bodyStrong">
-                          {rule.symbol}
-                        </Txt>
-                        <Txt numberOfLines={2} variant="small">
-                          {describeRule(rule)}
-                        </Txt>
-                        <Txt numberOfLines={1} variant="caption">
-                          {[
-                            describeValue(rule),
-                            rule.lastTriggeredAt
-                              ? `fired ${timeAgo(rule.lastTriggeredAt, now)}`
-                              : rule.lastCheckedAt
-                                ? `checked ${timeAgo(rule.lastCheckedAt, now)}`
-                                : 'not checked yet',
-                          ]
-                            .filter(Boolean)
-                            .join(' · ')}
-                        </Txt>
-                      </View>
-                      <Switch
-                        onValueChange={() => toggle(rule)}
-                        thumbColor={rule.enabled ? colors.mint : colors.textMuted}
-                        trackColor={{ false: colors.cardAlt, true: alpha(colors.mint, 0.35) }}
-                        value={rule.enabled}
-                      />
-                    </Pressable>
-                  </View>
-                ))
+                        <View style={{ flex: 1, minWidth: 0 }}>
+                          <View style={styles.ruleTitle}>
+                            <Txt numberOfLines={1} style={{ flexShrink: 1 }} variant="bodyStrong">
+                              {rule.symbol}
+                            </Txt>
+                            {waiting ? <Tag color={colors.caution} icon="notifications" label="Triggered" /> : null}
+                          </View>
+                          <Txt numberOfLines={2} variant="small">
+                            {describeRule(rule)}
+                          </Txt>
+                          <Txt numberOfLines={waiting ? 2 : 1} variant="caption">
+                            {[
+                              describeValue(rule),
+                              waiting
+                                ? `${rule.lastTriggeredAt ? `fired ${timeAgo(rule.lastTriggeredAt, now)}` : 'fired'} · re-arms when the condition clears`
+                                : rule.lastTriggeredAt
+                                  ? `fired ${timeAgo(rule.lastTriggeredAt, now)}`
+                                  : rule.lastCheckedAt
+                                    ? `checked ${timeAgo(rule.lastCheckedAt, now)}`
+                                    : 'not checked yet',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </Txt>
+                        </View>
+                        <Switch
+                          accessibilityLabel={`${rule.symbol} watchdog ${on ? 'on' : 'paused'}`}
+                          onValueChange={() => toggle(rule)}
+                          thumbColor={on ? colors.mint : colors.textMuted}
+                          trackColor={{ false: colors.cardAlt, true: alpha(colors.mint, 0.35) }}
+                          value={on}
+                        />
+                      </Pressable>
+                    </View>
+                  )
+                })
               ) : (
                 <Txt variant="small">
-                  No watchdogs yet. Open any token and tap Watch, or pick one of your recent scans below.
+                  {suggestions.length > 0
+                    ? 'No watchdogs yet. Open any token and tap Watch, or pick one of your recent scans below.'
+                    : 'No watchdogs yet. Open any token and tap Watch to get a notification when it changes.'}
                 </Txt>
               )}
               {data && data.alerts.length > 0 ? (
@@ -488,6 +554,7 @@ const styles = StyleSheet.create({
     borderColor: alpha(colors.mint, 0.35),
   },
   rule: { flexDirection: 'row', alignItems: 'center', gap: space.md, paddingVertical: 10 },
+  ruleTitle: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   ruleBadge: {
     position: 'absolute',
     right: -4,

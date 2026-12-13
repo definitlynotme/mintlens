@@ -1,12 +1,16 @@
 import { ATTRIBUTION, type RiskVerdict, type SwapBuildResponse, type SwapGuard, type SwapQuoteResponse, type XRayResponse } from './contract.ts'
 import type { Ctx } from './ctx.ts'
 import { DEFAULT_JUPITER_BASE, sessionSecret } from './env.ts'
-import { USDC_MINT, WRAPPED_SOL_MINT, bytesToBase64Url, hmacSha256, isSolanaAddress } from './solana.ts'
-import { HttpError, clamp, num, round, timingSafeEqual } from './util.ts'
+import { SKR_MINT, USDC_MINT, WRAPPED_SOL_MINT, bytesToBase64Url, hmacSha256, isSolanaAddress } from './solana.ts'
+import type { UpstreamResult } from './upstream.ts'
+import { HttpError, clamp, num, round, timingSafeEqual, withDeadline } from './util.ts'
 import { transferTaxPct } from './scoring.ts'
 import { recentXRay } from './xray.ts'
 
 type Json = Record<string, any>
+
+const NET = '/onchain/networks/solana'
+const FAILED: UpstreamResult<Json> = { ok: false, state: 'unavailable', status: 0 }
 
 /** Deep, canonical assets that do not need a rug check. */
 const MAJORS = new Set([
@@ -14,6 +18,42 @@ const MAJORS = new Set([
   USDC_MINT,
   'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
 ])
+
+/**
+ * Tokens the app offers to pay with (or receive) beside the majors. Unlike a major, SKR is still X-Rayed when the
+ * other side is a major; against a long-tail token, the long-tail token is the side that gets checked.
+ */
+const PAY_WITH = new Set([SKR_MINT])
+
+/** From this much worse than CoinGecko's on-chain price, the guard warns. */
+export const FAIR_WARN_PCT = 2
+/** From this much worse, a buy needs an explicit override. A sell only warns: see buildGuard. */
+export const FAIR_OVERRIDE_PCT = 5
+/** Below this value (USD at CoinGecko's price) on either leg, rounding swamps the comparison: no check. */
+export const FAIR_MIN_LEG_USD = 1
+/** Below this many base units of output, integer rounding alone can move the price by 0.1% or more: no check. */
+export const FAIR_MIN_OUT_UNITS = 1000
+
+/** A trade valued at CoinGecko's on-chain USD prices, next to what the route actually gives. */
+export interface FairPrice {
+  /** What the user pays, at CoinGecko's price for the input token. */
+  inUsd: number
+  /** What the user receives, at CoinGecko's price for the output token. */
+  outUsd: number
+  /**
+   * How much worse this route is than CoinGecko's prices, in percent: paying more for the token on a buy, receiving
+   * less for it on a sell. Negative when the route beats CoinGecko's price.
+   */
+  premiumPct: number
+}
+
+/** The guard as /v1/swap/quote returns it: the contract's SwapGuard plus the CoinGecko fair-price check. */
+export type FairSwapGuard = SwapGuard & {
+  /** `FairPrice.premiumPct`; null when the pair is majors-only (not checked) or CoinGecko had no fresh price for a side. */
+  premiumVsCoinGeckoPct: number | null
+  fairInUsd: number | null
+  fairOutUsd: number | null
+}
 
 function jupiterBase(ctx: Ctx): string {
   return (ctx.env.JUPITER_API_BASE?.trim() || DEFAULT_JUPITER_BASE).replace(/\/+$/, '')
@@ -65,11 +105,14 @@ interface GuardInput {
   priceImpactPct: number | null
   tradeUsd: number | null
   slippageBps: number
+  /** The trade at CoinGecko's on-chain prices; null or missing when not measured. */
+  fair?: FairPrice | null
 }
 
 /** Turns the X-Ray verdict plus the size of this specific trade into a go / warn / stop decision. */
-export function buildGuard(input: GuardInput): SwapGuard {
+export function buildGuard(input: GuardInput): FairSwapGuard {
   const { xray, buyingRisk, priceImpactPct, tradeUsd, slippageBps } = input
+  const fair = input.fair ?? null
   const warnings: string[] = []
   let requiresOverride = false
   let blocked = false
@@ -124,13 +167,100 @@ export function buildGuard(input: GuardInput): SwapGuard {
     warnings.push(liquiditySharePct >= 100 ? 'This trade is larger than all the DEX liquidity left for the token.' : `This trade is ${liquiditySharePct}% of all DEX liquidity for the token.`)
   }
 
-  return { verdict, score, priceImpactPct, liquiditySharePct, slippageBps, warnings: [...new Set(warnings)], requiresOverride, blocked }
+  // Jupiter's price impact is measured against its own route. CoinGecko's on-chain price is an outside reference:
+  // a route through a thin or skewed pool shows up here even when the impact looks small. The reference can lag by
+  // up to a minute, so only buys are gated on it: an exit (sell) is warned, never held back behind the override.
+  if (fair && fair.premiumPct >= FAIR_WARN_PCT) {
+    // Rounded down, so the text never says 5% for a premium that stays under the override threshold.
+    const pct = Math.floor(fair.premiumPct * 10) / 10
+    const sym = xray?.token.symbol ?? 'this token'
+    warnings.push(
+      buyingRisk
+        ? `This route pays ${pct}% more than CoinGecko's on-chain price for ${sym}.`
+        : `You would receive ${pct}% less than CoinGecko's on-chain price for ${sym}.`,
+    )
+    if (buyingRisk && fair.premiumPct >= FAIR_OVERRIDE_PCT) requiresOverride = true
+  }
+
+  return {
+    verdict,
+    score,
+    priceImpactPct,
+    liquiditySharePct,
+    slippageBps,
+    warnings: [...new Set(warnings)],
+    requiresOverride,
+    blocked,
+    premiumVsCoinGeckoPct: fair ? fair.premiumPct : null,
+    fairInUsd: fair ? fair.inUsd : null,
+    fairOutUsd: fair ? fair.outUsd : null,
+  }
 }
 
+/** 0 = major, 1 = pay-with token (SKR), 2 = long tail. */
+function rankOf(mint: string): number {
+  return MAJORS.has(mint) ? 0 : PAY_WITH.has(mint) ? 1 : 2
+}
+
+/** The side of the trade that gets the rug check: the riskier one, and the output when both are long-tail. */
 function riskSide(inputMint: string, outputMint: string): { mint: string; buying: boolean } | null {
-  if (!MAJORS.has(outputMint)) return { mint: outputMint, buying: true }
-  if (!MAJORS.has(inputMint)) return { mint: inputMint, buying: false }
-  return null
+  const input = rankOf(inputMint)
+  const output = rankOf(outputMint)
+  if (input === 0 && output === 0) return null
+  return output >= input ? { mint: outputMint, buying: true } : { mint: inputMint, buying: false }
+}
+
+interface PricedToken {
+  priceUsd: number
+  decimals: number
+}
+
+/** Known decimals of the majors and SKR, in case CoinGecko leaves them out. */
+const KNOWN_DECIMALS: Record<string, number> = {
+  [WRAPPED_SOL_MINT]: 9,
+  [USDC_MINT]: 6,
+  Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: 6,
+  [SKR_MINT]: 6,
+}
+
+/**
+ * CoinGecko's on-chain USD price and decimals for both mints, in one call. A side without a fresh price is missing:
+ * an expired copy served while CoinGecko is down is not used to judge a live quote.
+ */
+async function loadPrices(ctx: Ctx, inputMint: string, outputMint: string): Promise<Map<string, PricedToken>> {
+  const prices = new Map<string, PricedToken>()
+  const res = await withDeadline(ctx.cg.get<Json>(`${NET}/tokens/multi/${inputMint},${outputMint}`, { ttl: 10 }), ctx.sourceTimeoutMs, FAILED)
+  if (!res.ok || res.stale) return prices
+  const rows: Json[] = Array.isArray(res.data?.data) ? res.data.data : []
+  for (const row of rows) {
+    const attrs: Json = row?.attributes ?? {}
+    const mint = String(attrs.address ?? '')
+    const priceUsd = num(attrs.price_usd)
+    const decimals = num(attrs.decimals) ?? KNOWN_DECIMALS[mint] ?? null
+    if (!mint || priceUsd === null || priceUsd <= 0 || decimals === null || decimals < 0 || decimals > 18) continue
+    prices.set(mint, { priceUsd, decimals })
+  }
+  return prices
+}
+
+/**
+ * Values both legs of a quote at CoinGecko's prices. Null when either side has no price, or the trade is too small to
+ * compare honestly (a dust leg, or an output so few base units that rounding alone moves the price).
+ */
+export function fairPriceOf(
+  amounts: { inAmount: string; outAmount: string },
+  input: PricedToken | undefined,
+  output: PricedToken | undefined,
+  selling: boolean,
+): FairPrice | null {
+  if (!input || !output) return null
+  const inUsd = (Number(amounts.inAmount) / 10 ** input.decimals) * input.priceUsd
+  const outUsd = (Number(amounts.outAmount) / 10 ** output.decimals) * output.priceUsd
+  if (!Number.isFinite(inUsd) || !Number.isFinite(outUsd) || inUsd <= 0 || outUsd <= 0) return null
+  if (inUsd < FAIR_MIN_LEG_USD || outUsd < FAIR_MIN_LEG_USD || Number(amounts.outAmount) < FAIR_MIN_OUT_UNITS) return null
+  // A buy pays inUsd for tokens CoinGecko values at outUsd; a sell gives up inUsd of tokens for outUsd.
+  const premiumPct = selling ? (1 - outUsd / inUsd) * 100 : (inUsd / outUsd - 1) * 100
+  return { inUsd: round(inUsd, 4), outUsd: round(outUsd, 4), premiumPct: round(premiumPct, 2) }
 }
 
 async function loadRiskXray(ctx: Ctx, inputMint: string, outputMint: string): Promise<{ xray: XRayResponse | null; buying: boolean; unavailable: boolean }> {
@@ -156,31 +286,51 @@ const QUOTE_TTL_SECONDS = 300
 /** Where the seal rides inside the otherwise opaque quote the app hands back. */
 const SEAL_FIELD = '_mintlens'
 
-/** The fields the guard, the price and the user's minimum output depend on, in a fixed order. */
-function sealInput(quote: Json, expiry: number): string {
+/**
+ * The fields the guard, the price and the user's minimum output depend on, in a fixed order. The fair-price check
+ * made when the quote was issued is sealed with it, so the build step enforces the same check the user saw and a
+ * client cannot lower it. A quote without one seals exactly as before.
+ */
+function sealInput(quote: Json, expiry: number, fair: FairPrice | null): string {
   const fields = [quote.inputMint, quote.outputMint, quote.inAmount, quote.outAmount, quote.otherAmountThreshold, quote.swapMode, quote.slippageBps, quote.priceImpactPct, quote.swapUsdValue, quote.platformFee ?? null, quote.routePlan ?? null]
-  return `swap-quote:${expiry}:${JSON.stringify(fields)}`
+  const base = `swap-quote:${expiry}:${JSON.stringify(fields)}`
+  return fair ? `${base}:fair:${JSON.stringify([fair.inUsd, fair.outUsd, fair.premiumPct])}` : base
 }
 
-async function sealQuote(ctx: Ctx, quote: Json): Promise<Json> {
+async function sealQuote(ctx: Ctx, quote: Json, fair: FairPrice | null): Promise<Json> {
   const expiry = Math.floor(Date.now() / 1000) + QUOTE_TTL_SECONDS
-  const tag = bytesToBase64Url(await hmacSha256(sessionSecret(ctx.env), sealInput(quote, expiry)))
-  return { ...quote, [SEAL_FIELD]: { expiry, tag } }
+  const tag = bytesToBase64Url(await hmacSha256(sessionSecret(ctx.env), sealInput(quote, expiry, fair)))
+  return { ...quote, [SEAL_FIELD]: fair ? { expiry, tag, fair } : { expiry, tag } }
+}
+
+function fairFromSeal(value: unknown): FairPrice | null {
+  const fair = value as Json | null | undefined
+  if (!fair || typeof fair !== 'object') return null
+  const inUsd = num(fair.inUsd)
+  const outUsd = num(fair.outUsd)
+  const premiumPct = num(fair.premiumPct)
+  return inUsd === null || outUsd === null || premiumPct === null ? null : { inUsd, outUsd, premiumPct }
 }
 
 /** The quote exactly as Jupiter issued it, once its seal shows MintLens screened it unedited and recently. */
-async function unsealQuote(ctx: Ctx, sealed: Json): Promise<Json> {
+async function unsealQuote(ctx: Ctx, sealed: Json): Promise<{ quote: Json; fair: FairPrice | null }> {
   const { [SEAL_FIELD]: seal, ...quote } = sealed
   const expiry = Number(seal?.expiry)
   if (!seal || typeof seal.tag !== 'string' || !Number.isFinite(expiry)) throw new HttpError(403, 'This quote was not issued by MintLens. Get a fresh quote.', 'quote_tampered')
-  const expected = bytesToBase64Url(await hmacSha256(sessionSecret(ctx.env), sealInput(quote, expiry)))
+  // A seal that names a fair-price check must carry a well-formed one; a mangled one fails the tag below.
+  const fair = seal.fair === undefined ? null : fairFromSeal(seal.fair)
+  if (seal.fair !== undefined && !fair) throw new HttpError(403, 'This quote was changed after MintLens checked it. Get a fresh quote.', 'quote_tampered')
+  const expected = bytesToBase64Url(await hmacSha256(sessionSecret(ctx.env), sealInput(quote, expiry, fair)))
   if (!timingSafeEqual(expected, seal.tag)) throw new HttpError(403, 'This quote was changed after MintLens checked it. Get a fresh quote.', 'quote_tampered')
   if (expiry * 1000 < Date.now()) throw new HttpError(410, 'This quote expired. Get a fresh quote.', 'quote_expired')
-  return quote
+  return { quote, fair }
 }
 
 export async function buildSwapQuote(ctx: Ctx, params: URLSearchParams): Promise<SwapQuoteResponse> {
   const { inputMint, outputMint, amount } = validatePair(params.get('inputMint'), params.get('outputMint'), params.get('amount'))
+  // Majors-only pairs are neither X-Rayed nor priced against CoinGecko: nothing about them is long-tail.
+  const checked = riskSide(inputMint, outputMint) !== null
+  const pricesWork = checked ? loadPrices(ctx, inputMint, outputMint) : Promise.resolve(new Map<string, PricedToken>())
   const { xray, buying, unavailable } = await loadRiskXray(ctx, inputMint, outputMint)
 
   const requested = num(params.get('slippageBps'))
@@ -199,7 +349,9 @@ export async function buildSwapQuote(ctx: Ctx, params: URLSearchParams): Promise
   const impact = num(quote.priceImpactPct)
   const priceImpactPct = impact === null ? null : round(Math.abs(impact) * 100, 3)
   const tradeUsd = num(quote.swapUsdValue)
-  const guard = buildGuard({ xray, riskUnavailable: unavailable, buyingRisk: buying, priceImpactPct, tradeUsd, slippageBps })
+  const prices = await pricesWork
+  const fair = checked ? fairPriceOf(quote as { inAmount: string; outAmount: string }, prices.get(inputMint), prices.get(outputMint), !buying) : null
+  const guard = buildGuard({ xray, riskUnavailable: unavailable, buyingRisk: buying, priceImpactPct, tradeUsd, slippageBps, fair })
   const route: string[] = Array.isArray(quote.routePlan) ? [...new Set((quote.routePlan as Json[]).map((leg) => String(leg?.swapInfo?.label ?? '')).filter(Boolean))] : []
 
   return {
@@ -213,7 +365,7 @@ export async function buildSwapQuote(ctx: Ctx, params: URLSearchParams): Promise
     route,
     guard,
     // Sealed, so /v1/swap/build can tell this quote (and the guard computed for it) was not edited on the way back.
-    quote: await sealQuote(ctx, quote),
+    quote: await sealQuote(ctx, quote, fair),
     attribution: ATTRIBUTION,
   }
 }
@@ -221,7 +373,7 @@ export async function buildSwapQuote(ctx: Ctx, params: URLSearchParams): Promise
 export async function buildSwapTransaction(ctx: Ctx, body: { quote?: unknown; userPublicKey?: unknown; override?: unknown }): Promise<SwapBuildResponse> {
   if (!isSolanaAddress(body.userPublicKey)) throw new HttpError(400, 'userPublicKey must be a Solana address', 'bad_wallet')
   if (!body.quote || typeof body.quote !== 'object') throw new HttpError(400, 'quote is required', 'bad_quote')
-  const quote = await unsealQuote(ctx, body.quote as Json)
+  const { quote, fair } = await unsealQuote(ctx, body.quote as Json)
   const { inputMint, outputMint } = validatePair(quote.inputMint, quote.outputMint, quote.inAmount)
 
   // The guard is re-evaluated here so a risky swap cannot be built by skipping the quote screen.
@@ -234,6 +386,8 @@ export async function buildSwapTransaction(ctx: Ctx, body: { quote?: unknown; us
     priceImpactPct: impact === null ? null : Math.abs(impact) * 100,
     tradeUsd: num(quote.swapUsdValue),
     slippageBps: num(quote.slippageBps) ?? 50,
+    // The fair-price check made for this exact quote, carried in its seal: the same numbers the user was shown.
+    fair,
   })
   if (guard.blocked) throw new HttpError(403, guard.warnings[0] ?? 'MintLens blocked this swap', 'swap_blocked')
   if (guard.requiresOverride && body.override !== true) throw new HttpError(409, 'This swap needs an explicit risk override', 'override_required')

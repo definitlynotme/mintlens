@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
 import { evaluateRule } from '../src/alerts.ts'
-import { base64ToBytes, decodeBase58, decodeWireTransaction, encodeBase58, rpcCall, rpcTuning, verifyEd25519 } from '../src/solana.ts'
+import { base64ToBytes, decodeBase58, decodeWireTransaction, encodeBase58, isSolanaAddress, rpcCall, rpcTuning, verifyEd25519 } from '../src/solana.ts'
 import { buildGuard } from '../src/swap.ts'
+import { PRICE_FIRST_MINTS } from '../src/wallet.ts'
 import worker, { handleRequest } from '../src/worker.ts'
 import { BONK, GHOST, SKR, TEST_KEY, USDC, WSOL, b64, fixture, jsonResponse, makeWallet, mockFetch, resetAll, siwsMessage } from './helpers.mjs'
 
@@ -130,6 +131,7 @@ test('radar returns trending, fresh, SKR spotlight and tokenized stocks with qui
   const mega = fetchFn.cgCalls().find((c) => c.path.endsWith('/megafilter'))
   assert.equal(mega.query.networks, 'solana')
   assert.equal(mega.query.checks, 'good_gt_score,on_coingecko,has_social')
+  assert.equal(mega.query.reserve_in_usd_min, '200000', 'vetted pools hold about $100K on the token side: no "modest liquidity" Caution')
   assert.match(r.attribution.text, /GeckoTerminal/)
 })
 
@@ -248,6 +250,50 @@ test('wallet audit on the Demo plan reads balances from Solana and prices them w
   assert.equal(a.unpricedCount, 1)
   assert.ok(a.totalValueUsd > 183)
   assert.equal((await call(DEMO, fetchFn, 'GET', '/v1/wallet/not-a-wallet')).status, 400)
+})
+
+test('a Demo audit prices the majors first and lists every token past the pricing limit', async () => {
+  const wallet = await makeWallet()
+  const account = (mint, amount, decimals) => ({ account: { data: { parsed: { info: { mint, tokenAmount: { uiAmount: amount, decimals } } } } } })
+  // Seventy meme coins with huge raw balances, 5 USDC, and one NFT (one unit, no decimals).
+  const memes = Array.from({ length: 70 }, (_, i) => encodeBase58(new Uint8Array(32).fill(i + 10)))
+  const NFT = encodeBase58(new Uint8Array(32).fill(200))
+  const accounts = [...memes.map((mint, i) => account(mint, 1_000_000_000 - i, 6)), account(USDC, 5, 6), account(NFT, 1, 0)]
+  const priced = (mint) => ({
+    id: `solana_${mint}`,
+    type: 'token',
+    attributes: { address: mint, name: mint === USDC ? 'USD Coin' : 'Meme', symbol: mint === USDC ? 'USDC' : 'MEME', price_usd: mint === USDC ? '1.0' : '0.000001', total_reserve_in_usd: '900000' },
+    relationships: { top_pools: { data: [] } },
+  })
+  const fetchFn = mockFetch({
+    cg: (call) => (call.path.includes('/tokens/multi/') ? jsonResponse({ data: call.path.split('/tokens/multi/')[1].split(',').map(priced), included: [] }) : undefined),
+    rpc: { getTokenAccountsByOwner: ([, filter]) => ({ value: filter.programId?.startsWith('Tokenkeg') ? accounts : [] }) },
+  })
+  const a = await (await call(DEMO, fetchFn, 'GET', `/v1/wallet/${wallet.address}`)).json()
+  assert.equal(a.source, 'solana-rpc')
+
+  // Two calls of at most 30 mints, SOL and USDC in the first, however small the USDC balance.
+  const lookups = fetchFn.cgCalls().filter((c) => c.path.includes('/tokens/multi/'))
+  assert.equal(lookups.length, 2)
+  const asked = lookups.map((c) => c.path.split('/tokens/multi/')[1].split(','))
+  assert.ok(asked.every((chunk) => chunk.length <= 30))
+  assert.ok(asked[0].includes(WSOL) && asked[0].includes(USDC))
+  assert.equal(a.holdings.find((h) => h.mint === USDC).valueUsd, 5)
+
+  // Nothing is dropped: SOL, USDC, all seventy coins and the NFT are counted; the thirteen smallest are listed unpriced.
+  assert.equal(a.holdingsCount, 73)
+  assert.equal(a.holdings.length, 73)
+  assert.equal(a.unpricedCount, 13)
+  const smallest = a.holdings.find((h) => h.mint === memes[69])
+  assert.deepEqual(smallest.flags, ['unpriced'])
+  assert.equal(smallest.name, 'Not priced: past the audit limit')
+  // As on CoinGecko's own wallet data, an NFT is a holding without a price.
+  assert.deepEqual(a.holdings.find((h) => h.mint === NFT).flags, ['unpriced'])
+})
+
+test('the price-first list holds only valid, distinct mint addresses', () => {
+  assert.equal(new Set(PRICE_FIRST_MINTS).size, PRICE_FIRST_MINTS.length)
+  for (const mint of PRICE_FIRST_MINTS) assert.ok(isSolanaAddress(mint), mint)
 })
 
 // ── Sign-In With Solana ──────────────────────────────────────────────────────
@@ -640,7 +686,8 @@ test('stamp: sponsored devnet flow — user signs, relayer co-signs and broadcas
   const wire = base64ToBytes(stamp.transaction)
   const { signatures, message } = decodeWireTransaction(wire)
   assert.equal(signatures.length, 2)
-  assert.deepEqual([...message.slice(0, 3)], [2, 1, 1])
+  // Two signers (relayer, user); two read-only programs (Compute Budget, Memo).
+  assert.deepEqual([...message.slice(0, 3)], [2, 1, 2])
 
   // The wallet fills its own slot (index 1) and leaves the fee payer slot empty.
   const userSig = await wallet.sign(message)
