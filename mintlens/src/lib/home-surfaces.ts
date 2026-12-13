@@ -24,6 +24,7 @@ interface WidgetRowCache {
 
 interface WidgetStatePayload {
   signedIn: boolean
+  mode: 'watchdogs' | 'recent'
   watchCount: number
   /** When the oldest row's data was fetched (ms); 0 = no data yet. Shown as "Updated hh:mm". */
   updatedAt: number
@@ -109,54 +110,98 @@ export function refreshHomeSurfaces(options: { events?: AlertEvent[]; force?: bo
   return refreshing
 }
 
-async function rebuild({ events = [], force = false }: { events?: AlertEvent[]; force?: boolean }): Promise<void> {
-  const native = HomeSurfaces
-  if (!native) return
-  if (!force && native.widgetCount() === 0) return
-
-  const session = getSession($alertWallet.get())
-  if (!session) {
-    const state: WidgetStatePayload = { signedIn: false, watchCount: 0, updatedAt: 0, rows: [], lastAlert: null }
-    native.setWidgetState(JSON.stringify(state))
-    return
-  }
-
-  const list = await api.alerts(session.token)
-  const watched = watchedMints(list.alerts)
+async function populateRows(
+  targets: { mint: string; symbol: string; fallbackVerdict?: RiskVerdict; fallbackScore?: number | null }[],
+  force: boolean,
+): Promise<{ rows: Omit<WidgetRowCache, 'fetchedAt'>[]; updatedAt: number }> {
   const cache = readRowCache()
   const now = Date.now()
   const rows: (WidgetRowCache | (Omit<WidgetRowCache, 'fetchedAt'> & { fetchedAt: null }))[] = []
-  for (const { mint, symbol } of watched.slice(0, WIDGET_ROWS)) {
-    const cached = cache[mint]
+  for (const target of targets.slice(0, WIDGET_ROWS)) {
+    const cached = cache[target.mint]
     if (cached && !force && now - cached.fetchedAt < ROW_FRESH_MS) {
       rows.push(cached)
       continue
     }
-    const xray = await api.xray(mint).catch(() => null)
+    const xray = await api.xray(target.mint).catch(() => null)
     if (xray) rows.push(rowFromXRay(xray))
-    // No fresh X-Ray: the last one is kept, with its own time, so the widget shows how old it is. With none at all,
-    // the row shows the symbol and dashes, never the baseline taken when the watchdog was armed.
     else if (cached) rows.push(cached)
     else
       rows.push({
-        mint,
-        symbol,
-        verdict: 'UNKNOWN',
-        score: null,
+        mint: target.mint,
+        symbol: target.symbol,
+        verdict: target.fallbackVerdict ?? 'UNKNOWN',
+        score: target.fallbackScore ?? null,
         liquidityUsd: null,
         change24hPct: null,
         fetchedAt: null,
       })
   }
   const measured = rows.filter((row): row is WidgetRowCache => row.fetchedAt !== null)
-  writeRowCache(measured)
+  if (measured.length > 0) writeRowCache(measured)
+  return {
+    rows: rows.map(({ fetchedAt: _fetchedAt, ...row }) => row),
+    updatedAt: measured.length > 0 ? Math.min(...measured.map((row) => row.fetchedAt)) : 0,
+  }
+}
+
+async function rebuild({ events = [], force = false }: { events?: AlertEvent[]; force?: boolean }): Promise<void> {
+  const native = HomeSurfaces
+  if (!native) return
+  if (!force && native.widgetCount() === 0) return
+
+  const session = getSession($alertWallet.get())
+  if (session) {
+    const list = await api.alerts(session.token)
+    const watched = watchedMints(list.alerts)
+    if (watched.length > 0) {
+      const { rows, updatedAt } = await populateRows(watched, force)
+      const state: WidgetStatePayload = {
+        signedIn: true,
+        mode: 'watchdogs',
+        watchCount: watched.length,
+        updatedAt,
+        rows,
+        lastAlert: newestAlert([...list.events, ...events]),
+      }
+      native.setWidgetState(JSON.stringify(state))
+      return
+    }
+  }
+
+  // Fallback when unsigned or with zero watchdogs: show the user's most recent scanned tokens so the widget
+  // is immediately useful right after placing it.
+  const recent = $history.get().slice(0, WIDGET_ROWS)
+  if (recent.length > 0) {
+    const { rows, updatedAt } = await populateRows(
+      recent.map((scan) => ({
+        mint: scan.mint,
+        symbol: scan.symbol,
+        fallbackVerdict: scan.verdict,
+        fallbackScore: scan.score,
+      })),
+      force,
+    )
+    const fallbackAt = Math.max(...recent.map((scan) => scan.at))
+    const state: WidgetStatePayload = {
+      signedIn: Boolean(session),
+      mode: 'recent',
+      watchCount: 0,
+      updatedAt: updatedAt > 0 ? updatedAt : fallbackAt,
+      rows,
+      lastAlert: null,
+    }
+    native.setWidgetState(JSON.stringify(state))
+    return
+  }
 
   const state: WidgetStatePayload = {
-    signedIn: true,
-    watchCount: watched.length,
-    updatedAt: measured.length > 0 ? Math.min(...measured.map((row) => row.fetchedAt)) : 0,
-    rows: rows.map(({ fetchedAt: _fetchedAt, ...row }) => row),
-    lastAlert: newestAlert([...list.events, ...events]),
+    signedIn: Boolean(session),
+    mode: 'watchdogs',
+    watchCount: 0,
+    updatedAt: 0,
+    rows: [],
+    lastAlert: null,
   }
   native.setWidgetState(JSON.stringify(state))
 }
@@ -276,5 +321,8 @@ export function startHomeSurfaces(): () => void {
   } catch {
     // Nothing placed, or nothing stored yet.
   }
-  return $history.listen(syncRecentTokens)
+  return $history.listen(() => {
+    syncRecentTokens()
+    if (HomeSurfaces && HomeSurfaces.widgetCount() > 0) void refreshHomeSurfaces()
+  })
 }

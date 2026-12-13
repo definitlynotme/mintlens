@@ -10,7 +10,7 @@ No runtime dependencies. Plain TypeScript on Web APIs, run directly by Node 22.1
 
 ```bash
 cp .dev.vars.example .dev.vars   # add a CoinGecko key, and a SESSION_SECRET for sign-in, watchdogs, stamps and swaps
-npm test                         # 369 tests, no network, no key
+npm test                         # 342 tests, no network, no key
 npm run dev                      # http://127.0.0.1:8787
 ```
 
@@ -71,7 +71,8 @@ All responses are JSON with CoinGecko and GeckoTerminal attribution included. Er
 | `GET /v1/health`                                     | Status, data tier, feature flags (`sessions`, `swap`, `sponsoredStamps`, ...).                                                                                                            |
 | `GET /v1/health/rpc`                                 | Operator diagnostics: which Solana RPC endpoints this deployment can reach (hosts only) and why sponsored stamps are or are not on offer.                                                 |
 | `GET /v1/xray/:mint`                                 | The full X-Ray: identity, market, pools, order flow, holders, top traders, liquidity events, whale trades, contract safety, the risk result with every check, and which sources answered. An incomplete scan is sent with `Cache-Control: no-store`. A pool address answers 404 with `pool: { mint, symbol }`, the token that pool trades. Before CoinGecko publishes a new token's own liquidity, `market.poolReserveUsd` sums its pool reserves (complete pool lists only): an upper bound that can mark the token as thin, the same way the Radar card does, but never stands in for `liquidityUsd`. |
-| `GET /v1/xray/:mint/extra`                           | Two checks outside the score (`scored: false`). PumpSwap uses the on-chain LP counter, burn share and creator holdings. CoinGecko lock figures apply to Raydium, Meteora DAMM v2 and owner-verified DAMM v1. Exit states are `pullable`, `withdrawn`, `locked`, `partial`, `unlocked`, `curve`, `unclear` and `not_checked`. Concentrated and unknown pools return `unclear`. The ticker search folds lookalike characters before querying and ranks by listing, liquidity and pool age. States are `original`, `lookalikes`, `shared`, `largest`, `unique` and `not_checked`. Pool results last 60 s (10 min for locked, withdrawn and curve), ticker candidates 10 min and complete responses 60 s. Partial chain reads and missing checks use `no-store`. Worst-case budget including cache operations is 42 subrequests with three RPC endpoints or 44 with four. |
+| `GET /v1/xray/:mint/extra`                           | Three checks outside the score (`scored: false`): live Jupiter exit quote (`sellProbe`, `$100` or `$25` on `<$2.5K` pools to USDC, returning `ok`, `unsellable`, or `not_checked`; routing quote, not on-chain VM execution), main-pool LP pullability (`exit`: PumpSwap on-chain LP counter/burn/creator holdings or CoinGecko `locked_liquidity_percentage`), and homoglyph-folding same-ticker copycat ranking (`lookalikes`). Pool results last 60 s (10 min for locked, withdrawn and curve), ticker candidates 10 min, exit quotes 60 s and complete responses 60 s. Partial chain reads and missing checks use `no-store`. |
+| `GET /v1/resolve-post?url=`                          | Allowlisted X/Twitter post URL resolver (FxTwitter with Twitter oEmbed fallback, 5 min cache, rate-limited 30/min) so sharing a post link from Android's X app extracts contract addresses, pool links, or `$ticker`s. |
 | `GET /v1/ohlcv/:mint?range=1H\|6H\|1D\|1W\|1M&pool=` | Candles, oldest first, for the deepest pool or the one given.                                                                                                                             |
 | `GET /v1/radar?duration=5m\|1h\|6h\|24h`             | Trending, just-launched and vetted pools (listed on CoinGecko, good GT Score, socials, at least $200K in the pool) with quick-risk flags, tokenized stocks, SKR spotlight. `vettedState` says why the vetted list is missing; 503 when trending and new pools both failed. |
 | `GET /v1/rwa/:id`                                    | Tokenized-asset detail: tokens per chain, Solana listings with each token's premium or discount to CoinGecko's reference price, and where it trades (`venuesState` says why that list is missing). |
@@ -122,7 +123,7 @@ All responses are JSON with CoinGecko and GeckoTerminal attribution included. Er
 
 ### Pages
 
-`/` landing page, `/track-record` live prospective accuracy report, `/privacy`, `/terms`, `/icon.png` (the app identity icon wallets show), `/.well-known/assetlinks.json`.
+`/` landing page, `/token/:mint` live X-Ray preview & Android App Link fallback, `/track-record` live prospective accuracy report (with `$5K+` calibration and full-sample calibration), `/privacy`, `/terms`, `/icon.png` (the app identity icon wallets show), `/.well-known/assetlinks.json`.
 
 ## How it protects the quota
 
@@ -154,6 +155,8 @@ src/xray.ts        X-Ray assembly, extra checks and OHLCV
 src/scoring.ts     the risk engine
 src/lp.ts          PumpSwap on-chain LP burn/creator check and CoinGecko lock checks
 src/lookalike.ts   homoglyph-folding same-ticker copycat ranking
+src/sell-probe.ts  live Jupiter test-sell simulation (token -> USDC)
+src/post.ts        allowlisted X/Twitter post URL resolver for Android share intent
 src/trackrecord.ts prospective accuracy sampler, 24h/72h outcome evaluator and hourly Solana devnet commitments
 src/seeker.ts      Seeker Genesis Token & .skr domain server-side verification and alert tiering
 src/market.ts      radar, tokenized assets, search
@@ -166,7 +169,7 @@ src/swap.ts        Jupiter quote, guard, CoinGecko fair-price check, sealed quot
 src/solana.ts      base58, Ed25519, transaction encoding, RPC
 src/contract.ts    request and response types, shared with the app
 scripts/           relayer keygen and independent on-chain commitment verifier (verify-commitment.mjs)
-test/              node:test suites (369 tests) with CoinGecko response fixtures
+test/              node:test suites (342 tests) with CoinGecko response fixtures
 ```
 
 Data provided by [CoinGecko](https://www.coingecko.com/en/api). On-chain data provided by [GeckoTerminal](https://www.geckoterminal.com).

@@ -22,6 +22,7 @@ internal data class WidgetAlert(val title: String, val at: Long, val test: Boole
  */
 internal data class WidgetState(
   val signedIn: Boolean,
+  val mode: String,
   val watchCount: Int,
   val updatedAt: Long,
   val rows: List<WidgetRow>,
@@ -31,7 +32,7 @@ internal data class WidgetState(
     private const val PREFS = "mintlens_home_surfaces"
     private const val KEY = "widget_state_v1"
 
-    val EMPTY = WidgetState(signedIn = false, watchCount = 0, updatedAt = 0L, rows = emptyList(), lastAlert = null)
+    val EMPTY = WidgetState(signedIn = false, mode = "watchdogs", watchCount = 0, updatedAt = 0L, rows = emptyList(), lastAlert = null)
 
     fun save(context: Context, json: String) {
       // Parsed first: malformed input never replaces a good state.
@@ -75,6 +76,7 @@ internal data class WidgetState(
         }
         WidgetState(
           signedIn = root.optBoolean("signedIn", false),
+          mode = root.optString("mode", "watchdogs").ifBlank { "watchdogs" },
           watchCount = root.optInt("watchCount", list.size),
           updatedAt = root.optLong("updatedAt", 0L),
           rows = list,

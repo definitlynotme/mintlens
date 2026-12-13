@@ -12,6 +12,7 @@ import type {
   HealthResponse,
   OhlcvResponse,
   RadarResponse,
+  ResolvePostResponse,
   RwaDetailResponse,
   SearchResponse,
   SeekerProfileResponse,
@@ -201,6 +202,8 @@ export const api = {
     request<RadarResponse>(`/v1/radar?duration=${duration}`, { signal, timeoutMs: 40_000 }),
   rwa: (id: string, signal?: AbortSignal) => request<RwaDetailResponse>(`/v1/rwa/${enc(id)}`, { signal }),
   search: (query: string, signal?: AbortSignal) => request<SearchResponse>(`/v1/search?q=${enc(query)}`, { signal }),
+  resolvePost: (url: string, signal?: AbortSignal) =>
+    request<ResolvePostResponse>(`/v1/resolve-post?url=${enc(url)}`, { signal, timeoutMs: 12_000 }),
   // Public chain facts (Seeker Genesis Token, .skr name); the server keeps them for a day.
   seekerProfile: (wallet: string, signal?: AbortSignal) =>
     request<SeekerProfileResponse>(`/v1/seeker/${enc(wallet)}`, { signal, timeoutMs: 20_000 }),

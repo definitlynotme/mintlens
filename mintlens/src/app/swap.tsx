@@ -38,7 +38,16 @@ import { api, ApiError } from '@/lib/api/client'
 import { useWalletAudit, useXRay } from '@/lib/api/hooks'
 import { SKR_MINT, USDC_MINT, WSOL_MINT } from '@/lib/config'
 import { describeError, isUserCancel, isWalletSessionClosed, isWalletTimeout, type Problem } from '@/lib/errors'
-import { fmtAmount, fmtBps, fmtShare, fmtUsd, fromBaseUnits, shortAddress, toBaseUnits } from '@/lib/format'
+import {
+  floorDecimal,
+  fmtAmount,
+  fmtBps,
+  fmtShare,
+  fmtUsd,
+  fromBaseUnits,
+  shortAddress,
+  toBaseUnits,
+} from '@/lib/format'
 import { haptic } from '@/lib/haptics'
 import { useDebounced } from '@/lib/hooks'
 import { APP_SETTINGS_LABEL, openAppSettings } from '@/lib/notify'
@@ -64,10 +73,7 @@ function majorFromMint(mint: string): Major | null {
 
 /** The whole balance, rounded down to the token's decimals, so "Max" never asks for more than the wallet holds. */
 function maxAmount(held: number | null, decimals: number | null): string | null {
-  if (held === null || !(held > 0) || decimals === null) return null
-  const places = Math.min(decimals, 9)
-  const floored = Math.floor(held * 10 ** places) / 10 ** places
-  return floored > 0 ? String(Number(floored.toFixed(places))) : null
+  return floorDecimal(held, decimals)
 }
 
 /** Reads the existing Seeker Genesis Token hook for a connected wallet; renders nothing. */
@@ -352,7 +358,9 @@ export default function SwapScreen() {
     setSide(next)
     setOverride(false)
     setError(null)
-    setAmount(next === 'buy' ? MAJORS[major].presets[1] : held ? String(Number((held / 2).toPrecision(6))) : '')
+    setAmount(
+      next === 'buy' ? MAJORS[major].presets[1] : (floorDecimal(held !== null ? held / 2 : null, tokenDecimals) ?? ''),
+    )
   }
 
   function changeMajor(next: Major) {
@@ -520,7 +528,10 @@ export default function SwapScreen() {
                       <Chip
                         key={share}
                         label={share === 1 ? 'Max' : `${share * 100}%`}
-                        onPress={() => setAmount(String(Number((held * share).toPrecision(8))))}
+                        onPress={() => {
+                          const next = floorDecimal(held * share, tokenDecimals)
+                          if (next) setAmount(next)
+                        }}
                       />
                     ))}
                   </View>

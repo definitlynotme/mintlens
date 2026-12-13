@@ -99,19 +99,30 @@ internal object WatchdogWidget {
   fun build(context: Context, state: WidgetState, now: Long): RemoteViews {
     val views = RemoteViews(context.packageName, R.layout.home_surfaces_widget)
 
-    views.setOnClickPendingIntent(R.id.home_surfaces_title, Links.pending(context, Links.WATCHDOGS, 1))
+    val title = context.getString(R.string.home_widget_title)
+    val recentMode = state.mode == "recent" && state.rows.isNotEmpty()
+    views.setOnClickPendingIntent(
+      R.id.home_surfaces_title,
+      Links.pending(context, if (recentMode) Links.LENS else Links.WATCHDOGS, 1),
+    )
     views.setOnClickPendingIntent(R.id.home_surfaces_empty, Links.pending(context, Links.WATCHDOGS, 1))
     views.setOnClickPendingIntent(R.id.home_surfaces_scan, Links.pending(context, Links.SCAN, 2))
     views.setOnClickPendingIntent(R.id.home_surfaces_paste, Links.pending(context, Links.PASTE, 3))
 
-    val title = context.getString(R.string.home_widget_title)
-    views.setTextViewText(R.id.home_surfaces_title, if (state.watchCount > 0) "$title · ${state.watchCount}" else title)
+    views.setTextViewText(
+      R.id.home_surfaces_title,
+      when {
+        recentMode -> "Recent X-Rays"
+        state.watchCount > 0 -> "$title · ${state.watchCount}"
+        else -> title
+      },
+    )
 
     val empty = when {
-      state.updatedAt <= 0L && state.rows.isEmpty() && !state.signedIn -> context.getString(R.string.home_widget_never)
+      state.rows.isNotEmpty() -> null
+      state.updatedAt <= 0L && !state.signedIn -> context.getString(R.string.home_widget_never)
       !state.signedIn -> context.getString(R.string.home_widget_signed_out)
-      state.rows.isEmpty() -> context.getString(R.string.home_widget_empty)
-      else -> null
+      else -> context.getString(R.string.home_widget_empty)
     }
     views.setViewVisibility(R.id.home_surfaces_empty, if (empty == null) View.GONE else View.VISIBLE)
     if (empty != null) views.setTextViewText(R.id.home_surfaces_empty, empty)

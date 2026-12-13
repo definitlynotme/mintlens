@@ -190,6 +190,25 @@ export function shortAddress(address: string | null | undefined, chars = 4): str
   return address.length > chars * 2 + 1 ? `${address.slice(0, chars)}…${address.slice(-chars)}` : address
 }
 
+/**
+ * Formats a positive balance rounded DOWN to `decimals` (at most 9) as a plain decimal string
+ * (never scientific notation like "5e-7" and never rounding above `value`), safe for `toBaseUnits`.
+ */
+export function floorDecimal(value: number | null | undefined, decimals: number | null | undefined): string | null {
+  if (value === null || value === undefined || !Number.isFinite(value) || value <= 0) return null
+  if (decimals === null || decimals === undefined || !Number.isInteger(decimals) || decimals < 0) return null
+  let places = Math.min(decimals, 9)
+  while (places > 0 && value * 10 ** places > 1e15) places -= 1
+  const scale = 10 ** places
+  let units = Math.floor(value * scale + 1e-9)
+  if (units / scale > value) units = Math.floor(value * scale)
+  if (!Number.isFinite(units) || units <= 0) return null
+  const floored = units / scale
+  if (floored >= 1e20) return null
+  const text = floored.toFixed(places)
+  return places > 0 ? text.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '') : text
+}
+
 /** Converts a UI amount ("0.25") into base units as a decimal string, without floating point drift. */
 export function toBaseUnits(amount: string, decimals: number): string | null {
   const clean = amount.trim().replace(',', '.')

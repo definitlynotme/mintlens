@@ -138,7 +138,7 @@ function Disconnected({
       <Txt style={{ textAlign: 'center' }} variant="caption">
         {seeker
           ? 'Connect with Seeker uses the wallet built into your Seeker. "Use another wallet" connects through Mobile Wallet Adapter to any wallet on your phone. Signing then stays with the wallet you chose until you disconnect.'
-          : 'Connect with Mobile Wallet Adapter. Tested with Phantom and Solana Fake Wallet. See the wallet matrix for versions and known warnings.'}
+          : 'Connect through Mobile Wallet Adapter to Seed Vault or any Solana wallet on your phone.'}
       </Txt>
     </Card>
   )

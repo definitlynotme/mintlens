@@ -22,6 +22,7 @@ import { LOOKALIKE_METHOD, lookalikeCheck } from './lookalike.ts'
 import { isTransientExit, lpExitCheck } from './lp.ts'
 import { aggregateFlow, cleanImage, isBaseOf, parsePools, toPoolSummary, type PoolView } from './pools.ts'
 import { THIN_LIQUIDITY_USD, scoreRisk, type RiskFacts } from './scoring.ts'
+import { sellProbeCheck } from './sell-probe.ts'
 import { fetchLargestAccounts, fetchMintOnchain, isSolanaAddress, type LargestAccount, type MintOnchainInfo } from './solana.ts'
 import { stateOf, type GetOptions, type UpstreamResult } from './upstream.ts'
 import { HttpError, num, round, shortAddress, withDeadline } from './util.ts'
@@ -697,7 +698,10 @@ async function composeExtra(ctx: Ctx, mint: string): Promise<XRayExtraResponse> 
   const poolsFailed = !bundle.result.ok && bundle.result.state !== 'not_found'
   const tickerUnread = t === null && i === null
   const tokenAbsent = !tokenRes.ok && tokenRes.state === 'not_found' && !infoRes.ok && infoRes.state === 'not_found'
-  const [exit, lookalikes] = await Promise.all([
+  const topPrice = top ? (isBaseOf(top, mint) ? num(top.attrs.base_token_price_usd) : num(top.attrs.quote_token_price_usd)) : null
+  const priceUsd = num(t?.price_usd) ?? topPrice
+  const liquidityUsd = num(t?.total_reserve_in_usd)
+  const [exit, lookalikes, sellProbe] = await Promise.all([
     poolsFailed
       ? Promise.resolve({ ...exitFallback, summary: "Not checked: CoinGecko's pool list did not answer." })
       : withDeadline(lpExitCheck(ctx, mint, top), EXTRA_CHECK_MS, exitFallback),
@@ -708,7 +712,7 @@ async function composeExtra(ctx: Ctx, mint: string): Promise<XRayExtraResponse> 
         mint,
         symbol: identity.symbol,
         name: identity.name,
-        liquidityUsd: num(t?.total_reserve_in_usd) === null ? null : round(num(t?.total_reserve_in_usd) as number, 2),
+        liquidityUsd: liquidityUsd === null ? null : round(liquidityUsd, 2),
         ageHours: ages.length > 0 ? round(Math.max(...ages), 1) : null,
         gtScore: num(i?.gt_score) === null ? null : round(num(i?.gt_score) as number, 1),
         listed: identity.coingeckoCoinId !== null,
@@ -716,6 +720,17 @@ async function composeExtra(ctx: Ctx, mint: string): Promise<XRayExtraResponse> 
       EXTRA_CHECK_MS,
       notChecked({ status: 'not_checked' as const, summary: '', symbol: identity.symbol, count: 0, rank: null, leader: null, ranked: [], method: LOOKALIKE_METHOD }),
     ),
+    withDeadline(
+      sellProbeCheck(ctx, {
+        mint,
+        symbol: identity.symbol,
+        priceUsd,
+        decimals: identity.decimals,
+        liquidityUsd,
+      }),
+      EXTRA_CHECK_MS,
+      notChecked({ status: 'not_checked' as const, summary: '', probeUsd: null, outUsd: null, priceImpactPct: null, lossPct: null, route: [] }),
+    ),
   ])
-  return { mint, fetchedAt: new Date().toISOString(), scored: false, exit, lookalikes, attribution: ATTRIBUTION }
+  return { mint, fetchedAt: new Date().toISOString(), scored: false, exit, lookalikes, sellProbe, attribution: ATTRIBUTION }
 }

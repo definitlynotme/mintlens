@@ -44,6 +44,7 @@ const LINK_SHAPES: readonly { kind: LinkKind; pattern: RegExp }[] = [
   { kind: 'mint', pattern: shape('geckoterminal\\.com/solana/tokens/<address>') },
   { kind: 'mint', pattern: shape('gmgn\\.ai/sol/token/(?:\\w+_)?<address>') },
   { kind: 'mint', pattern: shape('mintlens://token/<address>') },
+  { kind: 'mint', pattern: shape('mintlens[^/\\s]*/token/<address>') },
   // Trading sites whose links name the pool (pair), not the token. DexScreener is matched on its own below.
   { kind: 'pool', pattern: shape('geckoterminal\\.com/solana/pools/<address>') },
   { kind: 'pool', pattern: shape('photon-sol\\.tinyastro\\.io/(?:[a-z]{2}/)?lp/<address>') },
@@ -66,6 +67,15 @@ const DEXSCREENER = /dexscreener\.com\/solana\/([1-9a-z]{32,44})(?![0-9a-z])/i
 const DEXSCREENER_ALL = new RegExp(DEXSCREENER.source, 'gi')
 
 const COINGECKO_COIN = /coingecko\.com\/(?:[a-z]{2}(?:-[a-z]{2,4})?\/)?coins\/([a-z0-9][a-z0-9-]{0,79})/i
+
+/** Public X / Twitter post links (Android's X app shares only the link, not the post text). */
+const X_POST_URL =
+  /https?:\/\/(?:(?:www|mobile)\.)?(?:x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com)\/(?:i\/web\/)?[A-Za-z0-9_]{1,30}\/status(?:es)?\/\d{5,22}(?:[/?#][^\s]*)?/i
+
+export function xPostUrl(input: string | null | undefined): string | null {
+  const match = X_POST_URL.exec(input ?? '')
+  return match ? match[0].replace(/[),.;!?]+$/, '') : null
+}
 
 export function isMintLike(value: string): boolean {
   return value.length >= 32 && value.length <= 44 && isAddress(value)
@@ -149,6 +159,7 @@ export type Destination =
     }
   | { kind: 'wallet'; value: string }
   | { kind: 'search'; value: string }
+  | { kind: 'post'; value: string }
 
 /**
  * Solana Pay: `solana:<recipient>?amount=…&spl-token=<mint>`. A request for an SPL token opens that
@@ -186,6 +197,8 @@ export function destinationFor(input: string | null | undefined): Destination | 
   const coin = coinGeckoSearch(text)
   if (coin) return { kind: 'search', value: coin }
   if (found.cashtags.length > 0) return { kind: 'search', value: found.cashtags[0] }
+  const post = xPostUrl(text)
+  if (post) return { kind: 'post', value: post }
   return null
 }
 
@@ -197,6 +210,7 @@ export function hrefFor(destination: Destination): Href {
       params: destination.via ? { mint: destination.value, via: destination.via } : { mint: destination.value },
     }
   if (destination.kind === 'wallet') return { pathname: '/wallet/[address]', params: { address: destination.value } }
+  if (destination.kind === 'post') return { pathname: '/share', params: { text: destination.value } }
   return { pathname: '/', params: { q: destination.value } }
 }
 

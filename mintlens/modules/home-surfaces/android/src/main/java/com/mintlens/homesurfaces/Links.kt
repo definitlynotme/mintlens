@@ -7,6 +7,7 @@ import android.net.Uri
 
 /** Deep links into the app. Every home surface only ever opens a screen: none of them reads or sends anything. */
 internal object Links {
+  const val LENS = "mintlens://"
   const val SCAN = "mintlens://scan"
   const val PASTE = "mintlens://paste?auto=1"
   const val WATCHDOGS = "mintlens://alerts"

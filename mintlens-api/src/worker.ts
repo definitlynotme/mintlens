@@ -4,11 +4,12 @@ import { ATTRIBUTION, type ApiError, type HealthResponse } from './contract.ts'
 import { createCtx, memo, type Ctx } from './ctx.ts'
 import { sessionsConfigured, type Env } from './env.ts'
 import { ICON_PNG_BASE64 } from './icon.ts'
-import { landingPage, privacyPage, termsPage, trackRecordPage } from './pages.ts'
+import { landingPage, privacyPage, termsPage, tokenPage, trackRecordPage } from './pages.ts'
 import { buildRadar, buildRwaDetail, buildSearch, parseDuration, poolTokenOf } from './market.ts'
+import { resolvePost } from './post.ts'
 import { prepareStamp, relayerStatus, sponsorshipAvailable, stampCluster, submitStamp } from './stamp.ts'
 import { seekerIdentity, seekerProfile } from './seeker.ts'
-import { base64ToBytes, probeRpc } from './solana.ts'
+import { base64ToBytes, isSolanaAddress, probeRpc } from './solana.ts'
 import { getStore } from './store.ts'
 import { buildSwapQuote, buildSwapTransaction } from './swap.ts'
 import {
@@ -78,9 +79,10 @@ function clientKey(request: Request): string {
   return request.headers.get('CF-Connecting-IP') ?? request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() ?? 'local'
 }
 
-function html(body: string, maxAge = 3600): Response {
+function html(body: string, maxAge = 3600, status = 200): Response {
   return new Response(body, {
-    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': `public, max-age=${maxAge}`, 'X-Content-Type-Options': 'nosniff' },
+    status,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': maxAge > 0 ? `public, max-age=${maxAge}` : 'no-store', 'X-Content-Type-Options': 'nosniff' },
   })
 }
 
@@ -175,6 +177,22 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
     if (wait !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(wait) })
     return html(trackRecordPage(await buildTrackReport(ctx)), 300)
   }
+  if (method === 'GET' && seg[0] === 'token' && seg.length === 2) {
+    const ip = clientKey(request)
+    const wait = rateLimit(`r:${ip}`, 180, 60_000)
+    if (wait !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(wait) })
+    const mint = seg[1]
+    if (!isSolanaAddress(mint)) return html(tokenPage(mint, null, 'Not a valid Solana token address.'), 0, 400)
+    const budgetWait = xrayBudget(ip, mint)
+    if (budgetWait !== null) return errorJson(429, 'Too many different tokens scanned from this device. Try again in a minute.', 'client_rate_limited', { 'Retry-After': String(budgetWait) })
+    try {
+      const xray = await buildXRay(ctx, mint)
+      if (!xray) return html(tokenPage(mint, null, 'No Solana token market data was found at this address.'), 0, 404)
+      return html(tokenPage(mint, xray), xray.risk.incomplete ? 0 : 60, 200)
+    } catch {
+      return html(tokenPage(mint, null, 'Live data is temporarily unavailable. Open in MintLens or try again in a moment.'), 0, 503)
+    }
+  }
   if (seg[0] !== 'v1') return errorJson(404, 'Not found', 'not_found')
 
   const ip = clientKey(request)
@@ -259,6 +277,11 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
       return detail ? cachedJson(detail, 120) : errorJson(404, 'Unknown tokenized asset', 'not_found')
     }
     if (path === '/v1/search') return cachedJson(await buildSearch(ctx, url.searchParams.get('q') ?? ''), 60)
+    if (path === '/v1/resolve-post') {
+      const wait = rateLimit(`p:${ip}`, 30, 60_000)
+      if (wait !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(wait) })
+      return cachedJson(await resolvePost(ctx, url.searchParams.get('url')), 300)
+    }
     if (seg[1] === 'wallet' && seg.length === 3) return json(await buildWalletAudit(ctx, seg[2]), 200, { 'Cache-Control': 'private, max-age=20' })
     if (seg[1] === 'seeker' && seg.length === 3) {
       // A miss costs up to ~7 mainnet RPC reads: a tighter limit of its own.

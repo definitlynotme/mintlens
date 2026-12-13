@@ -2043,6 +2043,8 @@ export interface HeadlineHorizon {
   /** Collapse rates of the tokens rated High risk, of those rated Caution or Low risk, and of all of them. */
   highRisk: Proportion
   others: Proportion
+  caution?: Proportion
+  lowRisk?: Proportion
   all: Proportion
   /** High risk's collapse rate over all of them. */
   lift: number | null
@@ -2155,11 +2157,15 @@ interface HorizonTally {
   measured: number
   collapsed: number
   byFlags: ArrayLike<number>
-  /** The headline's split: tokens rated High risk, and those rated Caution or Low risk, collapsed of measured. */
+  /** The headline's split: tokens rated High risk, Caution or Low risk, and Caution / Low risk individually. */
   highK: number
   highN: number
   othersK: number
   othersN: number
+  cautionK: number
+  cautionN: number
+  lowK: number
+  lowN: number
 }
 
 interface GroupTally {
@@ -2204,7 +2210,14 @@ function headlineRow(key: GroupKey, t: GroupTally): HeadlineRow {
   const at = (h: HorizonTally): HeadlineHorizon => {
     const highRisk = proportion(h.highK, h.highN)
     const all = proportion(h.collapsed, h.measured)
-    return { highRisk, others: proportion(h.othersK, h.othersN), all, lift: h.highN > 0 && h.collapsed > 0 ? round(h.highK / h.highN / (h.collapsed / h.measured), 2) : null }
+    return {
+      highRisk,
+      others: proportion(h.othersK, h.othersN),
+      caution: proportion(h.cautionK, h.cautionN),
+      lowRisk: proportion(h.lowK, h.lowN),
+      all,
+      lift: h.highN > 0 && h.collapsed > 0 ? round(h.highK / h.highN / (h.collapsed / h.measured), 2) : null,
+    }
   }
   return { key, label: GROUP_LABEL[key], n: t.n, h24: at(t.at[0]), h72: at(t.at[1]) }
 }
@@ -2363,8 +2376,10 @@ export interface TrackReport {
   recall: { h24: RecallStats; h72: RecallStats }
   /** The verdict next to the baseline rules: tokens with $5K or more of liquidity at the verdict, then all tokens. */
   baselines: BaselineGroup[]
-  /** The X-Ray score against the collapse rates it stands for. */
+  /** The X-Ray score against the collapse rates it stands for (all tokens). */
   calibration: CalibrationStats
+  /** The same calibration restricted to tokens with $5K or more of liquidity at the verdict. */
+  calibrationFloor: CalibrationStats
   commitments: CommitmentSummary
   recent: RecentSample[]
   data: { days: TrackDay[]; index: string; page: string }
@@ -2498,8 +2513,8 @@ const B_LIST = B_QUICK + QUICK_BUCKETS.length
 const B_BAND = B_LIST + SOURCE_BUCKETS.length
 const BAND_LEN = 1 + VERDICT_BUCKETS.length
 const BUCKET_COUNT = B_BAND + BAND_BUCKETS.length * BAND_LEN
-/** Per group and horizon: measured, collapsed, highK, highN, othersK, othersN, then the flag histogram. */
-const HT_LEN = 6 + 2 * RULE_SETS
+/** Per group and horizon: measured, collapsed, highK, highN, othersK, othersN, cautionK, cautionN, lowK, lowN, then the flag histogram. */
+const HT_LEN = 10 + 2 * RULE_SETS
 const GROUP_LEN = 1 + RULE_SETS + HORIZONS.length * HT_LEN
 /** Per horizon: tokens collapsed by score (0-100), then survived by score. */
 const SCORE_LEN = 2 * 101
@@ -2507,8 +2522,9 @@ const G_FLOOR = 0
 const G_ALL = 1
 const O_GROUP = BUCKET_COUNT * BUCKET_LEN
 const O_SCORE = O_GROUP + 2 * GROUP_LEN
+const O_SCORE_FLOOR = O_SCORE + HORIZONS.length * SCORE_LEN
 /** Samples without a verdict, by reason: no record at CoinGecko, scans failed, no request budget. */
-const O_REASON = O_SCORE + HORIZONS.length * SCORE_LEN
+const O_REASON = O_SCORE_FLOOR + HORIZONS.length * SCORE_LEN
 const O_WITH_VERDICT = O_REASON + 3
 const O_ROWS = O_WITH_VERDICT + 1
 const AGG_LEN = O_ROWS + 1
@@ -2585,13 +2601,20 @@ function mergeChanges(lists: Changes[]): Changes {
 function tallyAt(c: Float64Array, o: number, flagged2: number, hit: number, split: number): void {
   c[o]++
   c[o + 1] += hit
-  c[o + 6 + flagged2 + hit]++
+  c[o + 10 + flagged2 + hit]++
   if (split === 1) {
     c[o + 2] += hit
     c[o + 3]++
   } else if (split === 2) {
     c[o + 4] += hit
     c[o + 5]++
+    c[o + 6] += hit
+    c[o + 7]++
+  } else if (split === 3) {
+    c[o + 4] += hit
+    c[o + 5]++
+    c[o + 8] += hit
+    c[o + 9]++
   }
 }
 
@@ -2604,28 +2627,33 @@ function tallyGroup(c: Float64Array, g: number, known: number, flagged2: number,
   if (hit72 >= 0) tallyAt(c, o + 1 + RULE_SETS + HT_LEN, flagged2, hit72, split)
 }
 
-function scoreAt(c: Float64Array, h: number, v: number, hit: number): void {
-  c[O_SCORE + h * SCORE_LEN + (hit === 1 ? 0 : 101) + v]++
+function scoreAt(c: Float64Array, offset: number, h: number, v: number, hit: number): void {
+  c[offset + h * SCORE_LEN + (hit === 1 ? 0 : 101) + v]++
 }
 
-/** A scored row as one character of an hour's `seq`: the horizon, the score (0-100) and whether it collapsed. */
+/** A scored row as one character of an hour's `seq`: floor bit, the horizon, the score (0-100) and whether it collapsed. */
 const BRIER_CHAR_BASE = 32
-const brierCode = (h: number, v: number, hit: number) => BRIER_CHAR_BASE + ((h << 8) | (v << 1) | hit)
+const brierCode = (h: number, v: number, hit: number, floor: number) => BRIER_CHAR_BASE + ((floor << 9) | (h << 8) | (v << 1) | hit)
 
 /**
  * The Brier sums per horizon, p(collapse) = (100 - score) / 100 against what happened, added in the given order:
  * floating-point sums depend on it, and this is the order the report has always added its rows in.
  */
-function brierSums(seqs: Iterable<string>): number[] {
-  const sums = HORIZONS.map(() => 0)
+function brierSums(seqs: Iterable<string>): { all: number[]; floor: number[] } {
+  const all = HORIZONS.map(() => 0)
+  const floor = HORIZONS.map(() => 0)
   for (const seq of seqs) {
     for (let i = 0; i < seq.length; i++) {
       const code = seq.charCodeAt(i) - BRIER_CHAR_BASE
+      const inFloor = (code >> 9) & 1
+      const h = (code >> 8) & 1
       const miss = (100 - ((code >> 1) & 127)) / 100 - (code & 1)
-      sums[code >> 8] += miss * miss
+      const sq = miss * miss
+      all[h] += sq
+      if (inFloor) floor[h] += sq
     }
   }
-  return sums
+  return { all, floor }
 }
 
 function charsOf(codes: number[]): string {
@@ -2638,7 +2666,7 @@ const validBrierSeq = (x: unknown): x is string => {
   if (typeof x !== 'string') return false
   for (let i = 0; i < x.length; i++) {
     const code = x.charCodeAt(i) - BRIER_CHAR_BASE
-    if (code < 0 || code >> 8 >= HORIZONS.length || ((code >> 1) & 127) > 100) return false
+    if (code < 0 || code >= (1 << 10) || ((code >> 8) & 1) >= HORIZONS.length || ((code >> 1) & 127) > 100) return false
   }
   return true
 }
@@ -2695,23 +2723,26 @@ function aggOf(lists: Iterable<Row[]>): Agg {
       const flagged2 = (bits & (RULE_SETS - 1)) * 2
       const known = bits >>> BASELINES.length
       const verdictCode = codes[0]
-      const split = verdictCode === 'D' ? 1 : verdictCode === 'C' || verdictCode === 'S' ? 2 : 0
+      const split = verdictCode === 'D' ? 1 : verdictCode === 'C' ? 2 : verdictCode === 'S' ? 3 : 0
       const hit24 = c24 === 'collapsed' ? 1 : c24 === 'survived' ? 0 : -1
       const hit72 = c72 === 'collapsed' ? 1 : c72 === 'survived' ? 0 : -1
       tallyGroup(c, G_ALL, known, flagged2, hit24, hit72, split)
       const l0 = row[1]
-      if (l0 !== null && l0 >= FLOOR_LIQUIDITY_USD) tallyGroup(c, G_FLOOR, known, flagged2, hit24, hit72, split)
+      const inFloor = l0 !== null && l0 >= FLOOR_LIQUIDITY_USD ? 1 : 0
+      if (inFloor) tallyGroup(c, G_FLOOR, known, flagged2, hit24, hit72, split)
       // Calibration: the score of every verdict but Unknown (scored 0 by convention, for want of data).
       const score = row[9]
       if (split !== 0 && typeof score === 'number') {
         const v = score <= 0 ? 0 : score >= 100 ? 100 : Math.round(score)
         if (hit24 >= 0) {
-          scoreAt(c, 0, v, hit24)
-          scored.push(brierCode(0, v, hit24))
+          scoreAt(c, O_SCORE, 0, v, hit24)
+          if (inFloor) scoreAt(c, O_SCORE_FLOOR, 0, v, hit24)
+          scored.push(brierCode(0, v, hit24, inFloor))
         }
         if (hit72 >= 0) {
-          scoreAt(c, 1, v, hit72)
-          scored.push(brierCode(1, v, hit72))
+          scoreAt(c, O_SCORE, 1, v, hit72)
+          if (inFloor) scoreAt(c, O_SCORE_FLOOR, 1, v, hit72)
+          scored.push(brierCode(1, v, hit72, inFloor))
         }
       }
 
@@ -2786,13 +2817,25 @@ function groupView(c: Float64Array, g: number): GroupTally {
   const o = O_GROUP + g * GROUP_LEN
   const at = (h: number): HorizonTally => {
     const a = o + 1 + RULE_SETS + h * HT_LEN
-    return { measured: c[a], collapsed: c[a + 1], highK: c[a + 2], highN: c[a + 3], othersK: c[a + 4], othersN: c[a + 5], byFlags: c.subarray(a + 6, a + HT_LEN) }
+    return {
+      measured: c[a],
+      collapsed: c[a + 1],
+      highK: c[a + 2],
+      highN: c[a + 3],
+      othersK: c[a + 4],
+      othersN: c[a + 5],
+      cautionK: c[a + 6],
+      cautionN: c[a + 7],
+      lowK: c[a + 8],
+      lowN: c[a + 9],
+      byFlags: c.subarray(a + 10, a + HT_LEN),
+    }
   }
   return { n: c[o], knownBy: c.subarray(o + 1, o + 1 + RULE_SETS), at: HORIZONS.map((_, h) => at(h)) }
 }
 
-function scoreView(c: Float64Array, h: number, brier: number): ScoreTally {
-  const o = O_SCORE + h * SCORE_LEN
+function scoreView(c: Float64Array, offset: number, h: number, brier: number): ScoreTally {
+  const o = offset + h * SCORE_LEN
   return { collapsed: c.subarray(o, o + 101), survived: c.subarray(o + 101, o + 202), brier }
 }
 
@@ -2802,7 +2845,7 @@ const BAND_ALL_LABEL: Record<LiquidityBandKey, string> = { under: `All under ${B
 function reportOf(
   state: TrackState,
   agg: Agg,
-  brier: number[],
+  brier: { all: number[]; floor: number[] },
   recent: RecentSample[],
   now: number,
   integrity: TrackReport['integrity'],
@@ -2877,7 +2920,8 @@ function reportOf(
     }),
     recall: { h24: recallOf(byVerdict, 24), h72: recallOf(byVerdict, 72) },
     baselines: [baselineGroup('floor', groups[0]), baselineGroup('all', groups[1])],
-    calibration: calibrationOf(HORIZONS.map((_, h) => scoreView(c, h, brier[h]))),
+    calibration: calibrationOf(HORIZONS.map((_, h) => scoreView(c, O_SCORE, h, brier.all[h]))),
+    calibrationFloor: calibrationOf(HORIZONS.map((_, h) => scoreView(c, O_SCORE_FLOOR, h, brier.floor[h]))),
     commitments,
     recent,
     data: { days: daysOf(state), index: '/v1/track-record/samples', page: '/track-record' },
@@ -2918,7 +2962,7 @@ interface StoredAgg {
   q: Record<string, string>
 }
 
-const AGG_SCHEMA = `${TRACK_METHOD.version}.agg2`
+const AGG_SCHEMA = `${TRACK_METHOD.version}.agg3`
 
 function encodeAgg(agg: Agg, rowsByHour: Record<string, number>, q: Record<string, string>): StoredAgg | undefined {
   if (!agg.finite) return undefined

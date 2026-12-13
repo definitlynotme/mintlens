@@ -123,7 +123,20 @@ function Audit({ displayName, walletAddress }: { displayName: string | null; wal
     notify.success('Address copied', shortAddress(walletAddress, 6))
   }
 
-  const holdings = data ? (showAll ? data.holdings : data.holdings.slice(0, 12)) : []
+  // Match the section header ("Flagged first"): put holdings with active exit/dump flags at the top,
+  // preserving USD value descending within each group.
+  const sortedHoldings = data
+    ? [...data.holdings].sort((a, b) => {
+        const rank = (holding: WalletHolding) => {
+          if (holding.flags.includes('illiquid') || holding.flags.includes('hard_to_exit')) return 0
+          if (holding.flags.includes('dumping')) return 1
+          if (holding.flags.includes('unpriced')) return 3
+          return 2
+        }
+        return rank(a) - rank(b) || (b.valueUsd ?? -1) - (a.valueUsd ?? -1)
+      })
+    : []
+  const holdings = showAll ? sortedHoldings : sortedHoldings.slice(0, 12)
   const safeValue = data ? Math.max(0, data.totalValueUsd - data.flaggedValueUsd) : 0
   // The tokens where this wallet locked in the most profit or loss, whichever way it went.
   const biggestPnl = (data?.pnl?.tokens ?? [])

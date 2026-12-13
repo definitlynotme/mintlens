@@ -95,9 +95,15 @@ function RateRow({ color, label, rate }: { color: string; label: string; rate: T
 function Body({ card, now }: { card: TrackCard; now: number }) {
   const { counts } = card
   const [choice, setChoice] = useState<Horizon | null>(null)
+  const [showAll, setShowAll] = useState(false)
   const horizon = choice ?? defaultHorizon(card)
   const hours = horizon === 'h72' ? 72 : 24
-  const small = card.headlineRows.some((row) => row[horizon].highRisk.n < 30 || row[horizon].others.n < 30)
+  const floorRow = card.headlineRows.find((r) => r.key === 'floor') ?? card.headlineRows[0]
+  const allRow = card.headlineRows.find((r) => r.key === 'all')
+  const floorRates = floorRow ? floorRow[horizon] : null
+  const allRates = allRow ? allRow[horizon] : null
+  const hasSplit = Boolean(floorRates?.caution && floorRates?.lowRisk)
+  const small = floorRates ? floorRates.highRisk.n < 30 || floorRates.others.n < 30 : false
   const due = firstOutcomesDue(card.collectionStartedAt)
   const method = card.method
   return (
@@ -120,29 +126,62 @@ function Body({ card, now }: { card: TrackCard; now: number }) {
       {counts.unknown[horizon] > 0 ? (
         <Txt variant="caption">{fmtCount(counts.unknown[horizon])} outcomes unavailable and excluded from rates.</Txt>
       ) : null}
-      {counts.measured[horizon] ? (
+      {counts.measured[horizon] && floorRates ? (
         <>
           <Txt variant="small">
             Collapse at {hours} h means price or liquidity fell at least 90%, or CoinGecko no longer returned the token
             or its price.
           </Txt>
-          {card.headlineRows.map((row) => {
-            const rates = row[horizon]
-            return (
-              <View key={row.key} style={styles.comparison}>
-                <Txt variant="bodyStrong">
-                  {row.key === 'floor' ? '$5K+ liquidity at the verdict' : 'All liquidity levels'}
+          <View style={styles.comparison}>
+            <Txt variant="bodyStrong">$5K+ liquidity at the verdict</Txt>
+            <RateRow color={colors.danger} label="High risk" rate={floorRates.highRisk} />
+            {hasSplit && floorRates.caution && floorRates.lowRisk ? (
+              <>
+                <RateRow color={colors.caution} label="Caution" rate={floorRates.caution} />
+                <RateRow color={colors.safe} label="Low risk" rate={floorRates.lowRisk} />
+              </>
+            ) : (
+              <RateRow color={colors.cyan} label="Caution or Low risk" rate={floorRates.others} />
+            )}
+            <Txt variant="caption">
+              {floorRates.all.n
+                ? `Overall ($5K+) · ${floorRates.all.k} of ${floorRates.all.n} collapsed (${floorRates.all.pct}%)`
+                : 'No measured outcomes in this group'}
+            </Txt>
+          </View>
+          {allRates ? (
+            <View style={styles.comparison}>
+              <Pressable
+                accessibilityRole="button"
+                hitSlop={6}
+                onPress={() => {
+                  haptic.tap()
+                  setShowAll((value) => !value)
+                }}
+                style={styles.disclosure}
+              >
+                <Txt style={{ flex: 1 }} variant="smallStrong">
+                  All liquidity levels (includes &lt;$5K pools)
                 </Txt>
-                <RateRow color={colors.danger} label="High risk" rate={rates.highRisk} />
-                <RateRow color={colors.cyan} label="Caution or Low risk" rate={rates.others} />
-                <Txt variant="caption">
-                  {rates.all.n
-                    ? `Overall · ${rates.all.k} of ${rates.all.n} collapsed (${rates.all.pct}%)`
-                    : 'No measured outcomes in this group'}
-                </Txt>
-              </View>
-            )
-          })}
+                <Ionicons color={colors.textMuted} name={showAll ? 'chevron-up' : 'chevron-down'} size={16} />
+              </Pressable>
+              {showAll ? (
+                <>
+                  <Txt variant="caption">
+                    Pools already under $5K at first sight are mostly inactive and rarely fall another 90%, so they
+                    count as survived and pull the unconditioned High risk rate down.
+                  </Txt>
+                  <RateRow color={colors.danger} label="High risk" rate={allRates.highRisk} />
+                  <RateRow color={colors.cyan} label="Caution or Low risk" rate={allRates.others} />
+                  <Txt variant="caption">
+                    {allRates.all.n
+                      ? `Overall (all) · ${allRates.all.k} of ${allRates.all.n} collapsed (${allRates.all.pct}%)`
+                      : 'No measured outcomes in this group'}
+                  </Txt>
+                </>
+              ) : null}
+            </View>
+          ) : null}
           {small ? (
             <Txt variant="caption">Some groups have fewer than 30 outcomes. Their estimates can change sharply.</Txt>
           ) : null}
@@ -237,6 +276,7 @@ const styles = StyleSheet.create({
     borderTopColor: colors.border,
     paddingTop: space.md,
   },
+  disclosure: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   rateHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   track: { height: 8, borderRadius: 4, backgroundColor: colors.border, overflow: 'hidden' },

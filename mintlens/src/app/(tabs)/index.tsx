@@ -75,6 +75,7 @@ export default function LensScreen() {
   const destination = destinationFor(text)
   const solanaPay = text.trim().startsWith('solana:')
   const walletTarget = destination?.kind === 'wallet' ? destination.value : null
+  const postTarget = destination?.kind === 'post' ? destination.value : null
   const tokenVia = destination?.kind === 'token' ? (destination.via ?? null) : null
   const tokenTargets = solanaPay
     ? destination?.kind === 'token'
@@ -216,6 +217,26 @@ export default function LensScreen() {
                 </Card>
               )
             })}
+            {postTarget ? (
+              <Card
+                onPress={() => open({ kind: 'post', value: postTarget })}
+                style={styles.actionCard}
+                tone={colors.cyan}
+              >
+                <View style={[styles.actionIcon, { backgroundColor: alpha(colors.cyan, 0.15) }]}>
+                  <Ionicons color={colors.cyan} name="chatbox-ellipses" size={20} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Txt numberOfLines={1} variant="bodyStrong">
+                    Read X post for token
+                  </Txt>
+                  <Txt numberOfLines={1} variant="caption">
+                    Fetch the post and X-Ray any contract address or $ticker inside
+                  </Txt>
+                </View>
+                <Ionicons color={colors.cyan} name="arrow-forward" size={20} />
+              </Card>
+            ) : null}
             {walletTarget ? (
               <Card
                 onPress={() => open({ kind: 'wallet', value: walletTarget })}

@@ -1,17 +1,18 @@
-import { ATTRIBUTION } from './contract.ts'
-import type { BaselineGroup, BucketStats, CommitStatus, HorizonStats, OutcomeClass, Proportion, RuleHorizon, ScoreFit, TrackReport, VerdictBucket } from './trackrecord.ts'
+import { ATTRIBUTION, type RiskVerdict, type XRayResponse } from './contract.ts'
+import type { BaselineGroup, BucketStats, CalibrationStats, CommitStatus, HorizonStats, OutcomeClass, Proportion, RuleHorizon, ScoreFit, TrackReport, VerdictBucket } from './trackrecord.ts'
+import { fmtPrice, fmtUsd, shortAddress } from './util.ts'
 
-const UPDATED = 'December 9, 2026'
+const UPDATED = 'December 13, 2026'
 const TERMS_UPDATED = 'December 8, 2026'
 
-function shell(title: string, body: string): string {
+function shell(title: string, body: string, headExtra = ''): string {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title} · MintLens</title>
-<style>
+${headExtra}<style>
   :root { color-scheme: dark; }
   body { margin: 0; background: #05080f; color: #d7e0ee; font: 16px/1.65 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
   main { max-width: 720px; margin: 0 auto; padding: 48px 22px 72px; }
@@ -52,6 +53,9 @@ export function landingPage(): string {
 <table>
 <tr><th>Route</th><th>What it returns</th></tr>
 <tr><td><code>GET /v1/xray/:mint</code></td><td>Token X-Ray: market, security, holders, order flow, liquidity events, verdict</td></tr>
+<tr><td><code>GET /v1/xray/:mint/extra</code></td><td>Extra checks beside the verdict: LP exit check, ticker lookalikes, and Jupiter sell probe</td></tr>
+<tr><td><code>GET /token/:mint</code></td><td>Shareable web preview and Android App Link landing page for any Solana token</td></tr>
+<tr><td><code>GET /v1/resolve-post</code></td><td>Resolves a public X/Twitter post URL to its text for share-sheet token extraction</td></tr>
 <tr><td><code>GET /v1/ohlcv/:mint</code></td><td>Price candles for the token's deepest pool</td></tr>
 <tr><td><code>GET /v1/radar</code></td><td>Trending and new Solana pools, vetted picks, SKR spotlight, tokenized stocks</td></tr>
 <tr><td><code>GET /v1/rwa/:id</code></td><td>Tokenized stock detail with Solana premium / discount</td></tr>
@@ -165,20 +169,27 @@ ${report.baselines.map(baselineTable).join('\n')}
 <p class="muted">${escapeHtml(report.method.baselines.text)} ${escapeHtml(report.method.metrics)}</p>`
 }
 
-function calibrationSection(report: TrackReport): string {
-  const c = report.calibration
+function calibrationTable(c: CalibrationStats): string {
   const fit = (f: ScoreFit, h: number) =>
     f.n === 0
       ? `${h} h: no outcomes yet.`
       : `${h} h, over ${f.n} tokens (${f.collapsed} collapsed): Brier score ${f.brier} against ${f.reference} for the base rate${f.skill !== null ? ` (skill ${f.skill})` : ''}${f.auc !== null ? `, AUC ${f.auc}` : ''}.`
   const rows = c.buckets.map((b) => `<tr><td>${b.from}–${b.to}</td><td>${b.impliedRiskPct[0]}–${b.impliedRiskPct[1]}%</td><td>${share(b.h24, '—')}</td><td>${share(b.h72, '—')}</td></tr>`)
-  return `<h2>Score calibration</h2>
-<p>The X-Ray score against what happened. Read as a forecast, a score of 80 stands for a 20% chance of collapse; the last two columns show the share that did collapse.</p>
-<div class="scroll"><table>
+  return `<div class="scroll"><table>
 <tr><th>Score</th><th>As a forecast</th><th>Collapsed after 24 h</th><th>Collapsed after 72 h</th></tr>
 ${rows.join('\n')}
 </table></div>
-<p>${fit(c.h72, 72)} ${fit(c.h24, 24)}</p>
+<p>${fit(c.h72, 72)} ${fit(c.h24, 24)}</p>`
+}
+
+function calibrationSection(report: TrackReport): string {
+  return `<h2>Score calibration</h2>
+<p>The X-Ray score against what happened. Read as a forecast, a score of 80 stands for a 20% chance of collapse; the last two columns show the share that did collapse.</p>
+<h3>Liquidity $5K or more at the verdict</h3>
+${calibrationTable(report.calibrationFloor)}
+<h3>All tokens</h3>
+${calibrationTable(report.calibration)}
+<p class="muted">Tokens already under $5K of liquidity at first sight are always rated High risk (low score), yet many are inactive micro-pools whose price barely moves further (0% median change), so they rarely cross the 90%-further-drop collapse rule and count as survived. The $5K+ row above removes that floor effect while this row keeps every sampled token.</p>
 <p class="muted">${escapeHtml(report.method.calibration.text)}</p>`
 }
 
@@ -298,7 +309,7 @@ ${report.headline ? `<p class="lead"><strong>${escapeHtml(report.headline)}</str
 ${integrity}
 <h2>High risk against the rest</h2>
 ${headlineTable(report)}
-<p class="muted">${escapeHtml(report.method.headline.text)}</p>
+<p class="muted">${escapeHtml(report.method.headline.text)} Pools already under $5K at first sight are often inactive bonding curves that cannot fall another 90% and therefore count as survived, which pulls the All tokens row down; the $5K+ row is the primary tradable comparison.</p>
 ${frozenMethodSection(report)}
 <h2>By MintLens verdict</h2>
 ${statsTable(report.byVerdict, 'Verdict', report.overall, 'vs all sampled')}
@@ -350,6 +361,7 @@ export function privacyPage(): string {
 <li><strong>Alerts you create.</strong> Stored on the MintLens API under your public wallet address (token, condition, threshold) and deleted when you delete the alert.</li>
 <li><strong>Seeker badge.</strong> After you sign in, MintLens keeps your wallet's Seeker Genesis Token mint and .skr name on its server for up to 24 hours, and only if the wallet holds one, so the Seeker badge loads quickly. These are public on-chain facts; nothing else is kept for the badge.</li>
 <li><strong>Addresses you audit.</strong> When you audit a wallet, its public address is sent to the MintLens API to look up public on-chain balances.</li>
+<li><strong>Shared X / Twitter links.</strong> Only when you share or paste a public X/Twitter post URL: the MintLens API fetches that public post text to extract any Solana contract address, pool link or ticker inside it. It is not linked to your wallet.</li>
 <li><strong>Technical logs.</strong> Our hosting provider may keep short-lived request logs (such as IP address and timestamp) for security and abuse prevention.</li>
 </ul>
 
@@ -365,7 +377,8 @@ export function privacyPage(): string {
 <ul>
 <li><strong>CoinGecko / GeckoTerminal</strong> provide the market and on-chain data. Requests are made by the MintLens API, so CoinGecko does not receive your IP address or wallet address from the app.</li>
 <li><strong>Solana RPC providers</strong> receive the public addresses and transactions needed to read balances and submit transactions you sign.</li>
-<li><strong>Jupiter</strong> provides swap routes. Quote requests are made by the MintLens API.</li>
+<li><strong>Jupiter</strong> provides swap and exit routing quotes. Quote requests are made by the MintLens API.</li>
+<li><strong>FxTwitter and X oEmbed</strong> (<code>api.fxtwitter.com</code>, <code>publish.twitter.com</code>) are queried by the MintLens API only when you share a public X/Twitter post URL so MintLens can read the post text. They never receive your IP address or wallet address from the app.</li>
 <li><strong>Your wallet app</strong> handles approvals through the Solana Mobile Wallet Adapter under its own privacy policy.</li>
 </ul>
 
@@ -412,5 +425,107 @@ export function termsPage(): string {
 
 <h2>Changes</h2>
 <p>These terms may be updated; the current version is always available at this address.</p>`,
+  )
+}
+
+const VERDICT_META: Record<RiskVerdict, { label: string; color: string; bg: string }> = {
+  SAFE: { label: 'LOW RISK', color: '#3df5b6', bg: 'rgba(61, 245, 182, 0.14)' },
+  CAUTION: { label: 'CAUTION', color: '#ffc043', bg: 'rgba(255, 192, 67, 0.14)' },
+  DANGER: { label: 'HIGH RISK', color: '#ff5470', bg: 'rgba(255, 84, 112, 0.14)' },
+  UNKNOWN: { label: 'UNKNOWN', color: '#8c9bb5', bg: 'rgba(140, 155, 181, 0.14)' },
+}
+
+const RELEASE_URL = 'https://github.com/definitlynotme/mintlens/releases/latest'
+
+/**
+ * Web preview + Android App Links fallback for `https://<host>/token/:mint`.
+ * Devices with MintLens installed open the native X-Ray screen directly via Digital Asset Links;
+ * browsers and desktop recipients land on this live X-Ray card.
+ */
+export function tokenPage(mint: string, xray: XRayResponse | null, errorMessage?: string): string {
+  const safeMint = escapeHtml(mint)
+  const appLink = `mintlens://token/${encodeURIComponent(mint)}`
+  const style = `<style>
+  .card { background: #0c1322; border: 1px solid #1b2840; border-radius: 16px; padding: 20px; margin: 18px 0; }
+  .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-weight: 700; font-size: 13px; letter-spacing: 0.04em; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin: 16px 0; }
+  .stat { background: #080e1a; border: 1px solid #172033; border-radius: 10px; padding: 10px 12px; }
+  .stat .k { font-size: 12px; color: #6f7f97; text-transform: uppercase; letter-spacing: 0.05em; }
+  .stat .v { font-size: 17px; font-weight: 700; color: #fff; margin-top: 2px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0; }
+  .btn { display: inline-block; padding: 11px 18px; border-radius: 10px; font-weight: 700; text-decoration: none; background: #3df5b6; color: #04130d; }
+  .btn.alt { background: #142036; color: #d7e0ee; border: 1px solid #243656; }
+  .flags { border-left: 3px solid #ff5470; padding-left: 12px; margin: 14px 0; }
+  .flags li { color: #ff9eb0; }
+</style>`
+
+  if (!xray) {
+    const note = escapeHtml(errorMessage ?? 'No market data found for this Solana address.')
+    return shell(
+      `Token ${shortAddress(mint)}`,
+      `${style}
+<h1>MintLens X-Ray</h1>
+<p><code>${safeMint}</code></p>
+<div class="card">
+  <p>${note}</p>
+</div>
+<div class="actions">
+  <a class="btn" href="${escapeHtml(appLink)}">Open in MintLens</a>
+  <a class="btn alt" href="${RELEASE_URL}">Download Android APK</a>
+</div>`,
+    )
+  }
+
+  const meta = VERDICT_META[xray.risk.verdict]
+  const sym = escapeHtml(xray.token.symbol)
+  const name = escapeHtml(xray.token.name)
+  const headline = escapeHtml(xray.risk.headline)
+  const summary = escapeHtml(xray.risk.summary)
+  const ogTitle = `${xray.token.symbol} — ${meta.label} ${xray.risk.score}/100 · MintLens X-Ray`
+  const ogDesc = `${xray.risk.headline}. ${xray.risk.summary}`
+  const headExtra = `<meta property="og:title" content="${escapeHtml(ogTitle)}">
+<meta property="og:description" content="${escapeHtml(ogDesc)}">
+<meta name="twitter:card" content="summary">
+`
+  const flagsHtml = xray.risk.criticalFlags.length
+    ? `<div class="flags"><strong>Red flags</strong><ul>${xray.risk.criticalFlags.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></div>`
+    : ''
+  const checksHtml = xray.risk.checks
+    .slice(0, 5)
+    .map((c) => `<li><strong>${escapeHtml(c.label)}</strong> — ${escapeHtml(c.detail)}</li>`)
+    .join('')
+
+  const liqLabel =
+    xray.market.liquidityUsd !== null
+      ? fmtUsd(xray.market.liquidityUsd)
+      : xray.market.poolReserveUsd != null
+        ? `≤ ${fmtUsd(xray.market.poolReserveUsd)}`
+        : '—'
+
+  return shell(
+    `${sym} (${meta.label} ${xray.risk.score}/100)`,
+    `${style}
+<h1>${sym} <span class="muted" style="font-weight:400;font-size:20px">${name}</span></h1>
+<p class="muted"><code>${safeMint}</code></p>
+<div class="card">
+  <span class="pill" style="color:${meta.color};background:${meta.bg}">${meta.label} · ${xray.risk.score}/100</span>
+  <h2 style="margin-top:14px;color:#fff">${headline}</h2>
+  <p>${summary}</p>
+  ${flagsHtml}
+  <div class="stats">
+    <div class="stat"><div class="k">Price</div><div class="v">${escapeHtml(fmtPrice(xray.market.priceUsd))}</div></div>
+    <div class="stat"><div class="k">Liquidity</div><div class="v">${escapeHtml(liqLabel)}</div></div>
+    <div class="stat"><div class="k">Holders</div><div class="v">${xray.holders.count !== null ? escapeHtml(xray.holders.count.toLocaleString('en-US')) : '—'}</div></div>
+    <div class="stat"><div class="k">Top 10 share</div><div class="v">${xray.holders.top10Pct !== null ? `${xray.holders.top10Pct.toFixed(1)}%` : '—'}</div></div>
+  </div>
+  ${checksHtml ? `<h3>Key checks</h3><ul>${checksHtml}</ul>` : ''}
+</div>
+<div class="actions">
+  <a class="btn" href="${escapeHtml(appLink)}">Open in MintLens</a>
+  <a class="btn alt" href="${RELEASE_URL}">Download Android APK</a>
+  <a class="btn alt" href="/track-record">Public Track Record</a>
+</div>
+<p class="muted">MintLens screens for risk. It cannot promise a token is safe, and nothing here is financial advice.</p>`,
+    headExtra,
   )
 }

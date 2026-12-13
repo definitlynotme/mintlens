@@ -12,7 +12,7 @@ import { Button, Card, Notice, StateView, Txt } from '@/components/ui'
 import { PinTokenButton } from '@/features/home-surfaces/pin-token-button'
 import { useWalletSession } from '@/features/wallet/data-access/use-wallet-session'
 import { ActionBar, ShareSheet, StampSheet, WatchSheet } from '@/features/xray/actions'
-import { ExtraChecksSection } from '@/features/xray/extra-checks'
+import { BagExitCard, ExtraChecksSection, TopExtraBanners, useXRayExtra } from '@/features/xray/extra-checks'
 import {
   AboutSection,
   ChartSection,
@@ -31,7 +31,7 @@ import {
 } from '@/features/xray/sections'
 import { ApiError } from '@/lib/api/client'
 import type { SearchHit } from '@/lib/api/contract'
-import { useAlerts, useSearch, useXRay } from '@/lib/api/hooks'
+import { useAlerts, useSearch, useWalletAudit, useXRay } from '@/lib/api/hooks'
 import { describeError } from '@/lib/errors'
 import { isMintLike, isPoolTerm } from '@/lib/extract'
 import { fmtUsd, shortAddress } from '@/lib/format'
@@ -218,7 +218,10 @@ export function XRayScreen({
   const valid = poolLink ? isPoolTerm(mint) : isMintLike(mint)
   const query = useXRay(valid && !poolLink ? mint : null)
   const xray = query.data
+  const extra = useXRayExtra(xray ? xray.mint : null)
   const session = useWalletSession()
+  const audit = useWalletAudit(session.address)
+  const heldHolding = xray ? (audit.data?.holdings.find((holding) => holding.mint === xray.mint) ?? null) : null
   // Only the count of watchdogs on this token: read once, kept current by the watch sheet, never polled.
   const alerts = useAlerts(session.token, false)
   const watching = (alerts.data?.alerts ?? []).filter((rule) => rule.mint === mint && rule.enabled).length
@@ -346,6 +349,7 @@ export function XRayScreen({
             <Hero xray={xray} />
             {/* CoinGecko asks for credit next to the data it powers: right under the verdict, on the first screen. */}
             <AttributionInline />
+            <TopExtraBanners extra={extra.data} symbol={xray.token.symbol} />
             {xray.risk.incomplete ? (
               <Notice
                 actionLabel={refreshing ? undefined : 'Rescan'}
@@ -360,10 +364,11 @@ export function XRayScreen({
               />
             ) : null}
             <CriticalFlags flags={xray.risk.criticalFlags} />
+            <BagExitCard holding={heldHolding} xray={xray} />
             <ChartSection xray={xray} />
             <StatsGrid xray={xray} />
             <Checklist xray={xray} />
-            <ExtraChecksSection mint={xray.mint} />
+            <ExtraChecksSection mint={xray.mint} query={extra} />
             <HoldersSection xray={xray} />
             <FlowSection xray={xray} />
             <LiquiditySection xray={xray} />

@@ -25,6 +25,7 @@ import {
 import { api, ApiError } from '@/lib/api/client'
 import { ATTRIBUTION, type AlertType, type XRayResponse } from '@/lib/api/contract'
 import { useHealth } from '@/lib/api/hooks'
+import { apiBase } from '@/lib/config'
 import { describeError, isUserCancel, type Problem } from '@/lib/errors'
 import { fmtCount, fmtPrice, fmtShare, fmtUsd, shortAddress } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
@@ -546,10 +547,11 @@ export function ShareSheet({ onClose, visible, xray }: { onClose: () => void; vi
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const base = apiBase()
   const summary = [
     `${xray.token.symbol} — ${verdictLabel(xray.risk.verdict)} ${xray.risk.score}/100 on MintLens X-Ray.`,
     `${xray.risk.headline}: ${xray.risk.summary}`,
-    xray.mint,
+    base ? `${base}/token/${xray.mint}` : xray.mint,
     `${ATTRIBUTION.coingecko.label}: ${ATTRIBUTION.coingecko.url}`,
     `${ATTRIBUTION.geckoterminal.label}: ${ATTRIBUTION.geckoterminal.url}`,
   ].join('\n')

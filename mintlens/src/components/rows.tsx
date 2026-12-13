@@ -128,8 +128,8 @@ export function PoolRow({
             {'  '}/{pool.quoteSymbol ?? '—'}
           </Txt>
         </Txt>
-        <Txt numberOfLines={1} variant="caption">
-          {fmtAge(pool.ageHours)} · pool {fmtUsd(pool.liquidityUsd)} · vol {fmtUsd(pool.volume24hUsd)}
+        <Txt adjustsFontSizeToFit minimumFontScale={0.82} numberOfLines={1} variant="caption">
+          {fmtAge(pool.ageHours)} · {fmtUsd(pool.liquidityUsd)} liq · {fmtUsd(pool.volume24hUsd)} vol
         </Txt>
         {/* Risk reasons get a second line rather than lose their ends next to a wide price. */}
         {pool.quickRisk.reasons.length > 0 ? (

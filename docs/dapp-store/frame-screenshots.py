@@ -33,14 +33,21 @@ SIZE = (1080, 1920)
 MAX_BYTES = 3 * 1024 * 1024
 
 # Keep in step with the table in docs/dapp-store/screenshots/README.md.
+# Captions are tuned to avoid single-word orphan lines at 64px bold on a 1080px canvas.
 CAPTIONS = {
     "01-xray-verdict.png": "Know before you ape",
-    "02-why-verdict.png": "Every check, and where it came from",
-    "03-high-risk.png": "The red flags that should stop you",
-    "04-radar.png": "New and trending pools, pre-screened",
-    "05-watchdogs.png": "Alerts when price, liquidity or the verdict move",
-    "06-guarded-swap.png": "A swap that checks the risk first",
-    "07-wallet-audit.png": "Which holdings you could actually sell",
+    "02-track-record.png": "Proven on-chain: 85% vs 0%",
+    "02-why-verdict.png": "Every check, with its source",
+    "03-high-risk.png": "Red flags that stop you",
+    "04-exit-lookalikes.png": "Exit quote, LP lock & clones",
+    "04-radar.png": "New & trending, pre-screened",
+    "05-radar.png": "New & trending, pre-screened",
+    "05-watchdogs.png": "Alerts when risk or price moves",
+    "06-watchdogs.png": "Rug alerts when risk moves",
+    "06-guarded-swap.png": "Swaps guarded by live risk",
+    "07-guarded-swap.png": "Swaps guarded by live risk",
+    "07-wallet-audit.png": "Audit any wallet or .skr name",
+    "08-wallet-audit.png": "Audit any wallet or .skr name",
     "08-stamp.png": "Your verdict, stamped on Solana",
     "09-share-entry.png": "Share any post to get a verdict",
 }
@@ -128,8 +135,13 @@ def place_screenshot(img: Image.Image, raw: Image.Image) -> None:
     )
 
 
-def frame(brand, raw_path: Path, out_dir: Path) -> None:
+def frame(brand, raw_path: Path, out_dir: Path, crop_top: int = 0, crop_bottom: int = 0) -> None:
     raw = Image.open(raw_path)
+    if crop_top > 0 or crop_bottom > 0:
+        bottom = raw.height - crop_bottom
+        if crop_top >= bottom:
+            raise SystemExit(f"{raw_path.name}: crop ({crop_top}, {crop_bottom}) exceeds height {raw.height}")
+        raw = raw.crop((0, crop_top, raw.width, bottom))
     if raw.width >= raw.height:
         raise SystemExit(f"{raw_path.name}: expected a portrait capture, got {raw.width}x{raw.height}")
     img = canvas(brand)
@@ -151,6 +163,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("source", type=Path, help="folder with the raw captures")
     parser.add_argument("--out", type=Path, default=OUT, help="output folder (default: docs/dapp-store/screenshots)")
+    parser.add_argument("--crop-top", type=int, default=0, help="pixels to trim from the top (system status bar)")
+    parser.add_argument("--crop-bottom", type=int, default=0, help="pixels to trim from the bottom (gesture bar)")
     args = parser.parse_args()
 
     raws = sorted(path for path in args.source.glob("*.png") if path.name in CAPTIONS)
@@ -158,7 +172,7 @@ def main() -> None:
         raise SystemExit(f"no captures named like {', '.join(CAPTIONS)} in {args.source}")
     brand = load_brand()
     for raw_path in raws:
-        frame(brand, raw_path, args.out)
+        frame(brand, raw_path, args.out, crop_top=args.crop_top, crop_bottom=args.crop_bottom)
     if not 4 <= len(raws) <= 8:
         print(f"note: the listing takes 4 to 8 previews; {len(raws)} written")
 

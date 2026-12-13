@@ -431,6 +431,13 @@ export interface SearchAddressMatch {
   pool?: string
 }
 
+export interface ResolvePostResponse {
+  url: string
+  provider: 'x'
+  author: string | null
+  text: string
+}
+
 export interface SearchResponse {
   query: string
   hits: SearchHit[]
@@ -753,13 +760,32 @@ export interface LookalikeCheck {
   method: string
 }
 
-/** `GET /v1/xray/:mint/extra`: checks shown beside the X-Ray. Neither changes the score or the verdict. */
+export type SellProbeStatus = 'ok' | 'unsellable' | 'not_checked'
+
+export interface SellProbeCheck {
+  status: SellProbeStatus
+  /** Target USD value sold in the Jupiter probe (at CoinGecko's price); null when not checked. */
+  probeUsd: number | null
+  /** Estimated USDC (or USDT for USDC) returned by Jupiter's route. */
+  outUsd: number | null
+  /** Jupiter's reported price impact, in percent. */
+  priceImpactPct: number | null
+  /** Effective exit loss vs CoinGecko's quoted USD price, in percent (positive = worse than quoted price). */
+  lossPct: number | null
+  /** DEX venue labels along Jupiter's route. */
+  route: string[]
+  summary: string
+}
+
+/** `GET /v1/xray/:mint/extra`: checks shown beside the X-Ray. Never changes the score or the verdict. */
 export interface XRayExtraResponse {
   mint: string
   fetchedAt: string
   scored: false
   exit: LpExitCheck
   lookalikes: LookalikeCheck
+  /** Live Jupiter test-sell simulation (token -> USDC). Present on APIs supporting the sell probe. */
+  sellProbe?: SellProbeCheck
   attribution: Attribution
 }
 
@@ -784,6 +810,9 @@ export interface TrackHeadlineHorizon {
   /** Collapse rates of the tokens rated High risk, of those rated Caution or Low risk, and of all of them. */
   highRisk: TrackProportion
   others: TrackProportion
+  /** Breakdown of `others` into Caution and Low risk; present on APIs supporting the split. */
+  caution?: TrackProportion
+  lowRisk?: TrackProportion
   all: TrackProportion
   /** High risk's collapse rate over all of them. */
   lift: number | null

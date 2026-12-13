@@ -1139,7 +1139,7 @@ test('F2: the Brier score and skill come out exactly as a row-by-row float sum i
 })
 
 /** Pinned: the stored aggregate of a fixed day. A change in what it holds needs a new AGG_SCHEMA, or old keys would be misread. */
-const AGG_PIN = { schema: 'v1.agg2', sha256: '1f737381035e9b72681c8b801241eb978277ac79872d673bd531b4730367d03f' }
+const AGG_PIN = { schema: 'v1.agg3', sha256: '28eb38d8bace5d998eb68276237608458924762b59cb73e7ec59aeed046210e0' }
 
 test('C-AGG-SCHEMA: the stored aggregate layout cannot change without a new AGG_SCHEMA', async () => {
   await syntheticHistory({ days: 6, perHour: 5, seed: 11 })
@@ -1148,4 +1148,21 @@ test('C-AGG-SCHEMA: the stored aggregate layout cannot change without a new AGG_
   const { s, ...layout } = agg
   assert.equal(s, AGG_PIN.schema, 'AGG_SCHEMA changed: pin the new layout below')
   assert.equal(sha256(JSON.stringify(layout)), AGG_PIN.sha256, 'the stored aggregate changed without a new AGG_SCHEMA: bump it (keys written with the old layout are then recomputed from their rows) and pin the new hash')
+})
+
+test('calibrationFloor and headline caution/lowRisk splits match the $5K+ universe only', async () => {
+  const { fetchFn } = await syntheticHistory({ days: 6, perHour: 5, seed: 11 })
+  const ctx = createCtx(ENV, fetchFn)
+  const report = await buildTrackReportUncached(ctx)
+  const floorRow = report.headlineRows.find((r) => r.key === 'floor')
+  assert.ok(floorRow)
+  for (const h of ['h24', 'h72']) {
+    assert.equal(floorRow[h].caution.k + floorRow[h].lowRisk.k, floorRow[h].others.k)
+    assert.equal(floorRow[h].caution.n + floorRow[h].lowRisk.n, floorRow[h].others.n)
+    assert.ok(report.calibrationFloor[h].n <= report.calibration[h].n)
+    assert.ok(report.calibrationFloor[h].n > 0)
+  }
+  const page = trackRecordPage(report)
+  assert.ok(page.includes('<h3>Liquidity $5K or more at the verdict</h3>'))
+  assert.ok(page.includes('<h3>All tokens</h3>'))
 })

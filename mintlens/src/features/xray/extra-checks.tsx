@@ -1,19 +1,39 @@
 import Ionicons from '@expo/vector-icons/Ionicons'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, type UseQueryResult } from '@tanstack/react-query'
 import { useRouter } from 'expo-router'
 import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native'
 
-import { Card, Divider, SectionHeader, Tag, Txt, type IconName } from '@/components/ui'
+import { Button, Card, Divider, SectionHeader, Tag, Txt, type IconName } from '@/components/ui'
 import { ApiError, api } from '@/lib/api/client'
-import type { LookalikeCheck, LookalikeStatus, LpEvidence, LpExitCheck, LpExitStatus } from '@/lib/api/contract'
-import { fmtAge, fmtUsd, shortAddress } from '@/lib/format'
+import type {
+  LookalikeCheck,
+  LookalikeStatus,
+  LpEvidence,
+  LpExitCheck,
+  LpExitStatus,
+  SellProbeCheck,
+  WalletHolding,
+  XRayExtraResponse,
+  XRayResponse,
+} from '@/lib/api/contract'
+import { USDC_MINT } from '@/lib/config'
+import {
+  floorDecimal,
+  fmtAge,
+  fmtAmount,
+  fmtShare,
+  fmtUsd,
+  fromBaseUnits,
+  shortAddress,
+  toBaseUnits,
+} from '@/lib/format'
 import { haptic } from '@/lib/haptics'
-import { colors, radius, space } from '@/lib/theme'
+import { alpha, colors, radius, space } from '@/lib/theme'
 
 /**
- * Two checks shown beside the verdict and never scored: can the main pool's liquidity be pulled in one transaction,
- * and which other Solana tokens share the ticker. Every line names where it was read; what could not be read says
- * "not checked".
+ * Checks shown beside the verdict and never scored: can the main pool's liquidity be pulled in one transaction,
+ * does a live Jupiter exit quote exist right now, and which other Solana tokens share the ticker.
+ * Every line names where it was read; what could not be read says "not checked".
  */
 
 export function useXRayExtra(mint: string | null | undefined) {
@@ -56,6 +76,21 @@ const LOOKALIKE_LOOK: Record<LookalikeStatus, Look> = {
 const lookOf = <K extends string>(table: Record<K, Look>, status: string): Look =>
   (table as Record<string, Look | undefined>)[status] ?? NEUTRAL
 
+function sellProbeLook(probe: SellProbeCheck): Look {
+  if (probe.status === 'unsellable')
+    return { label: 'No exit route / unsellable', color: colors.danger, icon: 'close-circle' }
+  if (probe.status === 'ok') {
+    if (
+      (probe.lossPct !== null && probe.lossPct >= 10) ||
+      (probe.priceImpactPct !== null && probe.priceImpactPct >= 10)
+    ) {
+      return { label: 'High exit loss', color: colors.caution, icon: 'alert-circle' }
+    }
+    return { label: 'Exit route live on Jupiter', color: colors.safe, icon: 'checkmark-circle' }
+  }
+  return { label: 'Not checked', color: colors.unknown, icon: 'remove-circle' }
+}
+
 const SOURCE: Record<LpEvidence['source'], string> = { 'solana-rpc': 'Solana RPC', coingecko: 'CoinGecko' }
 
 function Status({ color, icon, label }: { color: string; icon: IconName; label: string }) {
@@ -65,6 +100,179 @@ function Status({ color, icon, label }: { color: string; icon: IconName; label: 
       <Txt color={color} numberOfLines={1} variant="smallStrong">
         {label}
       </Txt>
+    </View>
+  )
+}
+
+/**
+ * High-priority banners shown right under the verdict ring (above the fold):
+ *  1) Impostor / lookalike alert when this mint is unlisted and CoinGecko lists another token under the same ticker.
+ *  2) Unsellable alert when Jupiter's live test sell finds no exit route.
+ */
+export function TopExtraBanners({ extra, symbol }: { extra: XRayExtraResponse | undefined; symbol: string }) {
+  const router = useRouter()
+  if (!extra) return null
+  const lookalikeLeader = extra.lookalikes.status === 'lookalikes' ? extra.lookalikes.leader : null
+  const unsellable = extra.sellProbe?.status === 'unsellable' ? extra.sellProbe : null
+  if (!lookalikeLeader && !unsellable) return null
+
+  return (
+    <View style={{ gap: space.sm }}>
+      {lookalikeLeader ? (
+        <Card style={styles.bannerCard} tone={colors.danger}>
+          <View style={styles.bannerHead}>
+            <Ionicons color={colors.danger} name="warning" size={20} />
+            <Txt color={colors.danger} style={{ flex: 1 }} variant="bodyStrong">
+              Not the CoinGecko-listed ${symbol}
+            </Txt>
+          </View>
+          <Txt variant="small">
+            This token is unlisted. CoinGecko lists {lookalikeLeader.name} ({shortAddress(lookalikeLeader.mint, 6)})
+            {lookalikeLeader.liquidityUsd !== null ? ` with ${fmtUsd(lookalikeLeader.liquidityUsd)} liquidity` : ''}{' '}
+            under the same ticker.
+          </Txt>
+          <Pressable
+            accessibilityLabel={`Open the CoinGecko-listed ${lookalikeLeader.symbol}`}
+            accessibilityRole="button"
+            onPress={() => {
+              haptic.tap()
+              router.push({ pathname: '/token/[mint]', params: { mint: lookalikeLeader.mint } })
+            }}
+            style={({ pressed }) => [styles.bannerAction, pressed && { opacity: 0.75 }]}
+          >
+            <Ionicons color={colors.mint} name="scan" size={16} />
+            <Txt color={colors.mint} style={{ flex: 1 }} variant="smallStrong">
+              Open CoinGecko-listed ${lookalikeLeader.symbol} ({shortAddress(lookalikeLeader.mint, 4)})
+            </Txt>
+            <Ionicons color={colors.mint} name="arrow-forward" size={16} />
+          </Pressable>
+        </Card>
+      ) : null}
+
+      {unsellable ? (
+        <Card style={styles.bannerCard} tone={colors.danger}>
+          <View style={styles.bannerHead}>
+            <Ionicons color={colors.danger} name="hand-left" size={20} />
+            <Txt color={colors.danger} style={{ flex: 1 }} variant="bodyStrong">
+              No Jupiter exit route
+            </Txt>
+          </View>
+          <Txt variant="small">{unsellable.summary}</Txt>
+        </Card>
+      ) : null}
+    </View>
+  )
+}
+
+/**
+ * Position-sized exit estimate when the connected wallet holds this token: runs a live Jupiter
+ * quote for selling the user's exact balance into USDC, alongside a one-tap exit into Guarded Swap.
+ */
+export function BagExitCard({ holding, xray }: { holding: WalletHolding | null | undefined; xray: XRayResponse }) {
+  const router = useRouter()
+  const balance = holding && holding.balance > 0 ? holding.balance : null
+  const decimals = xray.token.decimals
+  const sellableMint = xray.mint !== USDC_MINT
+  const floored = balance !== null && decimals !== null && sellableMint ? floorDecimal(balance, decimals) : null
+  const baseAmount = floored && decimals !== null ? toBaseUnits(floored, decimals) : null
+
+  const quote = useQuery({
+    queryKey: ['bag-exit-quote', xray.mint, baseAmount],
+    queryFn: ({ signal }) =>
+      api.swapQuote({ inputMint: xray.mint, outputMint: USDC_MINT, amount: baseAmount as string }, signal),
+    enabled: Boolean(baseAmount),
+    staleTime: 30_000,
+    retry: false,
+  })
+
+  if (balance === null || !sellableMint) return null
+
+  const outUsdc = quote.data ? fromBaseUnits(quote.data.outAmount, 6) : null
+  const impact = quote.data?.guard.priceImpactPct ?? null
+  const premium = quote.data?.guard.premiumVsCoinGeckoPct ?? null
+  const noRoute = quote.error instanceof ApiError && quote.error.code === 'no_route'
+  const severe = noRoute || (impact !== null && impact >= 10) || (premium !== null && premium >= 10)
+
+  return (
+    <Card style={{ gap: space.sm }} tone={severe ? colors.danger : colors.cyan}>
+      <View style={styles.bannerHead}>
+        <Ionicons color={severe ? colors.danger : colors.cyan} name="briefcase-outline" size={18} />
+        <Txt style={{ flex: 1 }} variant="bodyStrong">
+          Your bag exit
+        </Txt>
+        <Tag color={severe ? colors.danger : colors.cyan} label={`${fmtAmount(balance)} ${xray.token.symbol}`} />
+      </View>
+
+      {quote.isPending && baseAmount ? (
+        <View style={styles.loading}>
+          <ActivityIndicator color={colors.mint} size="small" />
+          <Txt variant="small">Quoting a full-bag exit on Jupiter…</Txt>
+        </View>
+      ) : outUsdc !== null && quote.data ? (
+        <>
+          <Txt variant="small">
+            Selling your {fmtAmount(balance)} {xray.token.symbol}
+            {holding?.valueUsd !== null && holding?.valueUsd !== undefined ? ` (~${fmtUsd(holding.valueUsd)})` : ''} now
+            returns <Txt variant="smallStrong">~{fmtUsd(outUsdc)} USDC</Txt>
+            {impact !== null ? ` (${fmtShare(impact, 1)} impact)` : ''}.
+          </Txt>
+          {premium !== null && premium >= 2 ? (
+            <Txt color={colors.caution} variant="caption">
+              Route returns {fmtShare(premium, 1)} less than CoinGecko&apos;s quoted price.
+            </Txt>
+          ) : null}
+          {quote.data.route.length > 0 ? (
+            <Txt variant="caption">Route: {quote.data.route.join(' → ')} · Source: Jupiter + CoinGecko</Txt>
+          ) : null}
+        </>
+      ) : noRoute ? (
+        <Txt color={colors.danger} variant="small">
+          Jupiter found no route to sell your {fmtAmount(balance)} {xray.token.symbol} into USDC right now.
+        </Txt>
+      ) : (
+        <Txt variant="small">
+          You hold {fmtAmount(balance)} {xray.token.symbol}
+          {holding?.valueUsd !== null && holding?.valueUsd !== undefined ? ` (~${fmtUsd(holding.valueUsd)})` : ''}. Open
+          Guarded Swap to quote a partial or full exit.
+        </Txt>
+      )}
+
+      <Button
+        full
+        icon="swap-horizontal"
+        label={`Sell ${xray.token.symbol} to USDC`}
+        onPress={() => {
+          haptic.tap()
+          router.push({
+            pathname: '/swap',
+            params: { mint: xray.mint, side: 'sell', amount: 'max', out: USDC_MINT },
+          })
+        }}
+        size="sm"
+        variant={severe ? 'primary' : 'secondary'}
+      />
+    </Card>
+  )
+}
+
+function SellProbeRow({ probe }: { probe: SellProbeCheck }) {
+  const look = sellProbeLook(probe)
+  return (
+    <View style={{ gap: 6 }}>
+      <View style={styles.rowHead}>
+        <Txt style={{ flex: 1 }} variant="bodyStrong">
+          Can you sell it right now?
+        </Txt>
+      </View>
+      <Status {...look} />
+      <Txt variant="small">{probe.summary}</Txt>
+      {probe.status !== 'not_checked' && probe.probeUsd !== null ? (
+        <Txt variant="caption">
+          Exit quote: ${probe.probeUsd} → {probe.outUsd !== null ? `~${fmtUsd(probe.outUsd)}` : '$0'}
+          {probe.priceImpactPct !== null ? ` · Impact ${fmtShare(probe.priceImpactPct, 1)}` : ''}
+          {' · Source: Jupiter routing quote (not on-chain tx execution)'}
+        </Txt>
+      ) : null}
     </View>
   )
 }
@@ -168,14 +376,27 @@ function LookalikeRow({ check, mint }: { check: LookalikeCheck; mint: string }) 
   )
 }
 
-export function ExtraChecksSection({ mint }: { mint: string }) {
-  const query = useXRayExtra(mint)
+export function ExtraChecksSection({
+  mint,
+  query: provided,
+}: {
+  mint: string
+  query?: UseQueryResult<XRayExtraResponse, Error>
+}) {
+  const fallback = useXRayExtra(provided ? null : mint)
+  const query = provided ?? fallback
   const data = query.data
   return (
     <Card>
-      <SectionHeader hint="Shown beside the verdict. Not part of the score." title="Exit and lookalikes" />
+      <SectionHeader hint="Shown beside the verdict. Not part of the score." title="Exit, sell test and lookalikes" />
       {data ? (
         <View style={{ gap: space.md }}>
+          {data.sellProbe ? (
+            <>
+              <SellProbeRow probe={data.sellProbe} />
+              <Divider />
+            </>
+          ) : null}
           <ExitRow exit={data.exit} />
           <Divider />
           <LookalikeRow check={data.lookalikes} mint={mint} />
@@ -190,7 +411,7 @@ export function ExtraChecksSection({ mint }: { mint: string }) {
       ) : (
         <View style={styles.loading}>
           <ActivityIndicator color={colors.mint} size="small" />
-          <Txt variant="small">Reading the pool on chain and searching for same-ticker tokens…</Txt>
+          <Txt variant="small">Checking Jupiter exit route, pool LP and same-ticker tokens…</Txt>
         </View>
       )}
     </Card>
@@ -201,6 +422,20 @@ const styles = StyleSheet.create({
   rowHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   status: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   evidence: { flexDirection: 'row', alignItems: 'flex-start', gap: 6, paddingLeft: 2 },
+  bannerCard: { gap: space.sm, backgroundColor: alpha(colors.danger, 0.08) },
+  bannerHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  bannerAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 2,
+    paddingVertical: 10,
+    paddingHorizontal: space.md,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: alpha(colors.mint, 0.45),
+    backgroundColor: alpha(colors.mint, 0.1),
+  },
   leader: {
     flexDirection: 'row',
     alignItems: 'center',

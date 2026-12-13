@@ -81,7 +81,7 @@ function SkrCard({ onPress, skr }: { onPress: () => void; skr: SkrSpotlight }) {
               <Tag color={colors.mint} icon="phone-portrait" label="Seeker token" />
             </View>
             <Txt numberOfLines={1} variant="caption">
-              {skr.name} · the token of the phone in your hand
+              {skr.name} · Seeker ecosystem token
             </Txt>
           </View>
           <View style={{ alignItems: 'flex-end' }}>

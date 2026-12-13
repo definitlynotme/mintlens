@@ -1,5 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons'
 import { useStore } from '@nanostores/react'
+import { address as toAddress } from '@solana/kit'
 import { useQueryClient } from '@tanstack/react-query'
 import * as Linking from 'expo-linking'
 import { useFocusEffect, useRouter } from 'expo-router'
@@ -22,10 +23,12 @@ import {
   Txt,
   type IconName,
 } from '@/components/ui'
+import { useHasSeekerGenesisToken } from '@/features/wallet/data-access/use-has-seeker-genesis-token'
 import { useWalletSession } from '@/features/wallet/data-access/use-wallet-session'
 import { api, ApiError } from '@/lib/api/client'
 import type { AlertEvent, AlertRule, AlertsResponse } from '@/lib/api/contract'
-import { useAlerts } from '@/lib/api/hooks'
+import { useAlerts, useWalletAudit } from '@/lib/api/hooks'
+import { USDC_MINT, WSOL_MINT } from '@/lib/config'
 import { describeError } from '@/lib/errors'
 import { fmtPrice, fmtShare, fmtUsd, timeAgo } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
@@ -43,6 +46,12 @@ const RULE_ICON: Record<AlertRule['type'], IconName> = {
   SELL_PRESSURE_ABOVE_PCT: 'swap-vertical',
   VERDICT_WORSENS: 'shield-half',
 }
+
+const SKIP_WALLET_SUGGESTIONS: ReadonlySet<string> = new Set([
+  WSOL_MINT,
+  USDC_MINT,
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
+])
 
 function describeRule(rule: AlertRule): string {
   switch (rule.type) {
@@ -135,6 +144,8 @@ export default function AlertsScreen() {
   const focused = useScreenFocused()
   const now = useTicker(30_000, focused)
   const alerts = useAlerts(session.token, focused)
+  const genesis = useHasSeekerGenesisToken(session.address ? toAddress(session.address) : null)
+  const audit = useWalletAudit(session.isSignedIn ? session.address : null)
   const [busy, setBusy] = useState<'signin' | 'test' | 'check' | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const [canNotify, setCanNotify] = useState(true)
@@ -283,7 +294,18 @@ export default function AlertsScreen() {
     router.push({ pathname: '/token/[mint]', params: sheet ? { mint, sheet } : { mint } })
   const signedIn = session.isSignedIn && !expired
   const watched = new Set((data?.alerts ?? []).map((rule) => rule.mint))
-  const suggestions = history.filter((scan) => !watched.has(scan.mint)).slice(0, 6)
+  const walletHoldings = (audit.data?.holdings ?? [])
+    .filter((holding) => !holding.isNative && !SKIP_WALLET_SUGGESTIONS.has(holding.mint) && !watched.has(holding.mint))
+    .sort((a, b) => {
+      const aRisky = a.flags.some((flag) => flag !== 'ok' && flag !== 'unpriced') ? 1 : 0
+      const bRisky = b.flags.some((flag) => flag !== 'ok' && flag !== 'unpriced') ? 1 : 0
+      return bRisky - aRisky || (b.valueUsd ?? -1) - (a.valueUsd ?? -1)
+    })
+    .slice(0, 6)
+  const walletSuggestedMints = new Set(walletHoldings.map((holding) => holding.mint))
+  const suggestions = history
+    .filter((scan) => !watched.has(scan.mint) && !walletSuggestedMints.has(scan.mint))
+    .slice(0, 6)
   const perk = data ? data.limit > 5 : false
   // A rule that fired waits for its condition to clear before it can fire again: on, but not armed.
   const live = (data?.alerts ?? []).filter((rule) => rule.enabled)
@@ -442,6 +464,28 @@ export default function AlertsScreen() {
               ) : null}
             </Card>
 
+            {walletHoldings.length > 0 ? (
+              <View>
+                <Txt style={{ marginBottom: space.sm }} variant="label">
+                  Watch tokens in your wallet
+                </Txt>
+                <View style={styles.wrap}>
+                  {walletHoldings.map((holding) => {
+                    const risky = holding.flags.some((flag) => flag !== 'ok' && flag !== 'unpriced')
+                    return (
+                      <Chip
+                        icon={risky ? 'warning-outline' : 'add'}
+                        key={holding.mint}
+                        label={holding.symbol}
+                        onPress={() => openToken(holding.mint, 'watch')}
+                        tone={risky ? colors.danger : colors.cyan}
+                      />
+                    )
+                  })}
+                </View>
+              </View>
+            ) : null}
+
             {suggestions.length > 0 ? (
               <View>
                 <Txt style={{ marginBottom: space.sm }} variant="label">
@@ -488,11 +532,13 @@ export default function AlertsScreen() {
                   size={20}
                 />
                 <View style={{ flex: 1 }}>
-                  <Txt variant="bodyStrong">{perk ? 'SKR holder perk active' : 'SKR holder perk'}</Txt>
+                  <Txt variant="bodyStrong">{perk ? 'Seeker / SKR perk active' : 'Seeker / SKR perk'}</Txt>
                   <Txt variant="small">
                     {perk
-                      ? `This wallet holds SKR, so it can arm ${data?.limit} watchdogs.`
-                      : 'Hold 100+ SKR in this wallet to raise the limit from 5 to 25 watchdogs.'}
+                      ? genesis.data === true
+                        ? `Seeker Genesis verified — this wallet can arm up to ${data?.limit} watchdogs.`
+                        : `Unlocked by a Seeker Genesis Token or 100+ SKR — this wallet can arm up to ${data?.limit} watchdogs.`
+                      : 'Hold a Seeker Genesis Token or 100+ SKR in this wallet to raise the limit from 5 to 25 watchdogs.'}
                   </Txt>
                 </View>
               </View>
