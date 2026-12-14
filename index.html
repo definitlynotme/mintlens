@@ -613,14 +613,19 @@
             <p class="eyebrow">Seeker · Solana Mobile · CoinGecko API</p>
             <h1>Know before<br />you <span>ape</span>.</h1>
             <p class="lead">
-              The only Solana Seeker rug-risk X-Ray with a live on-chain accuracy track record (88/88 hourly Solana
-              devnet SHA-256 commitments: 85% of $5K+ High Risk calls collapsed in 24 h vs 0% Low Risk). Built on 20
-              CoinGecko endpoints; stamps and guarded swaps are signed in your own wallet.
+              MintLens helps Seeker users spot lookalike Solana tokens before signing. Share a link, compare CoinGecko
+              liquidity and live Jupiter exit quotes, then verify how past verdicts held up via hourly SHA-256
+              commitments on Solana devnet (2026-12-14 04:36 UTC snapshot, 106 confirmed hourly batches / 1,007 sealed
+              of 1,013 sampled mints: at 72 h on $5K+ pools, 71 of 120 met the ≥90% drawdown/delisting rule and X-Ray
+              flagged 53/62 [85.5%] vs 0/17 [0.0%, 95% Wilson upper bound 18.4%] Low risk, AUC 0.868 vs equal-budget
+              pool age 52/62 [AUC 0.839]; across all 328 measured tokens at 72 h, High risk was 66/268 [24.6%] and AUC
+              0.448 — outcomes depend on starting liquidity, and a pre-registered <code>benchmark-v1</code> holdout
+              protocol freezes the <code>&lt;24 h</code> pool-age test at 2026-12-14 05:00 UTC).
             </p>
             <div class="actions">
               <a
                 class="btn primary"
-                href="https://github.com/definitlynotme/mintlens/releases/download/v1.1.0/mintlens-v1.1.0.apk"
+                href="https://github.com/definitlynotme/mintlens/releases/download/v1.1.1/mintlens-v1.1.1.apk"
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
                   <path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14" stroke-linecap="round" stroke-linejoin="round" />
@@ -635,7 +640,7 @@
               </a>
             </div>
             <ul class="facts" aria-label="About this build">
-              <li>v1.1.0 · 56 MB</li>
+              <li>v1.1.1 (build 6) · 56 MB</li>
               <li>Android 7.0+</li>
               <li>arm64-v8a and x86_64</li>
               <li>Release-signed</li>
@@ -687,10 +692,12 @@
             <li>
               <h3>Usefulness</h3>
               <p>
-                <strong>Lens → SKR · Seeker</strong> under “Try one”: the score, the verdict, live Jupiter exit quote,
-                LP pullability and copycat check — no wallet needed. Scroll down on Lens for
-                <strong>Does the verdict hold up?</strong> (live 24 h / 72 h track record with 88+ hourly devnet
-                SHA-256 commitments). <strong>Radar → Just launched</strong> puts a quick-risk dot on every fresh pool.
+                <strong>Lens → SKR · Seeker</strong> under “Try one”, or share a lookalike <code>$SKR</code> mint:
+                contract identity, CoinGecko listing status and same-ticker address comparison render <strong>first</strong>
+                above the verdict ring. Scroll down on Lens for <strong>Does the verdict hold up?</strong> (live 24 h /
+                72 h <code>$5K+</code> and all-sample outcomes shown together with 95% Wilson intervals, 106 confirmed
+                hourly devnet SHA-256 commitments covering 1,007 of 1,013 sampled mints, equal-budget pool-age
+                benchmarking at <code>/v1/track-record/benchmark</code>, and concrete error case studies).
               </p>
             </li>
             <li>
@@ -712,9 +719,14 @@
             <li>
               <h3>Solana integration (MWA)</h3>
               <p>
-                Any token → <strong>Guarded swap</strong>: a Jupiter quote behind the risk check, signed and sent
-                through Mobile Wallet Adapter. On a high-risk token the wallet opens only after
-                <strong>I read the warnings and want to swap anyway</strong>.
+                Any token → <strong>Guarded swap</strong>: shows contract short-address and listing status next to both
+                pay and receive amounts (plus an explicit same-ticker direction summary), preserves pay currency and
+                amount when switching to a listed token, stops spinning on no-route errors (<code>Change amount</code> /
+                <code>Retry quote</code>), switches unfunded wallets to <strong>Recheck balance</strong>, permanently
+                clears revoked confirmations on refresh, re-verifies clicked snapshot against live quote after awaiting
+                wallet return, and runs a live reverse exit quote for the exact buy amount; pauses buys with extreme
+                impact (≥50%) or no exit route identically at quote and build while keeping sells open. Verifies wallet
+                signer, target mints, amounts, slippage and allowlisted programs locally before opening MWA.
               </p>
             </li>
             <li>
@@ -745,11 +757,12 @@
               </li>
               <li>
                 A swap needs mainnet SOL. With an empty wallet you still see the quote, the risk check and the high-risk
-                stop, and <strong>Review in wallet</strong> says how much SOL is missing instead of opening the wallet.
+                stop, and MintLens shows how much SOL is missing and switches the button to
+                <strong>Recheck balance</strong> instead of opening the wallet.
               </li>
               <li>
-                Its status line can read “Verification failed” on a slow connection; connecting and signing work either
-                way.
+                In the Fake Wallet test app, the status line can read “Verification failed” even when Android App Links
+                are verified. Never ignore an identity warning in a real wallet — stop if a production wallet warns.
               </li>
             </ul>
           </aside>
@@ -775,10 +788,10 @@
                 width="540"
                 height="1136"
                 loading="lazy"
-                alt="X-Ray of a real mainnet fake $SKR impostor: 0/100 High risk and above-the-fold CoinGecko mismatch banner"
+                alt="X-Ray of a mainnet lookalike $SKR contract: 0/100 High risk and above-the-fold CoinGecko contract mismatch banner"
               />
               <figcaption>
-                <strong>Impostor caught</strong>0/100 High risk with a 1-tap jump to CoinGecko's listed $SKR.
+                <strong>Lookalike flagged</strong>0/100 High risk with a 1-tap jump to CoinGecko's listed $SKR.
               </figcaption>
             </figure>
             <figure>
@@ -787,9 +800,13 @@
                 width="540"
                 height="1136"
                 loading="lazy"
-                alt="Live on-chain track record: 85% of $5K+ High risk tokens collapsed in 24 h vs 0% Low risk, 88 of 88 hourly records confirmed on devnet"
+                alt="Live on-chain track record: 72 h and 24 h outcomes for $5K+ pools and all measured tokens with 95% Wilson bounds and hourly devnet SHA-256 commitments"
               />
-              <figcaption><strong>On-chain proof</strong>85% High risk vs 0% Low risk, committed hourly on devnet.</figcaption>
+              <figcaption>
+                <strong>On-chain proof</strong>At 72 h (12-14 04:36 UTC, 106 batches / 1,007 sealed of 1,013 sampled):
+                53/62 High risk vs 0/17 Low risk on $5K+ pools (AUC 0.868 vs equal-budget pool age 0.839); all 328
+                tokens: 66/268 vs 0/17 (AUC 0.448).
+              </figcaption>
             </figure>
             <figure>
               <img
@@ -815,7 +832,7 @@
             <li>
               <span
                 ><strong>Install.</strong> Download the APK and open it on the phone, or run
-                <code class="cmd">adb install mintlens-v1.1.0.apk</code></span
+                <code class="cmd">adb install mintlens-v1.1.1.apk</code></span
               >
             </li>
             <li>
@@ -866,7 +883,7 @@
           <div class="pair">
             <div class="card">
               <h3>CoinGecko API</h3>
-              <p class="big">The only market-data source, and the basis of every verdict.</p>
+              <p class="big">Primary market-data source, and the basis of every verdict.</p>
               <ul>
                 <li>
                   Twenty endpoints: token info, pools and pool lookup, holders, top traders, liquidity events, trades,
