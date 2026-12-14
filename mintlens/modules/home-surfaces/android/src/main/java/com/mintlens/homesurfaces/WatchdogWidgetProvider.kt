@@ -108,6 +108,7 @@ internal object WatchdogWidget {
     views.setOnClickPendingIntent(R.id.home_surfaces_empty, Links.pending(context, Links.WATCHDOGS, 1))
     views.setOnClickPendingIntent(R.id.home_surfaces_scan, Links.pending(context, Links.SCAN, 2))
     views.setOnClickPendingIntent(R.id.home_surfaces_paste, Links.pending(context, Links.PASTE, 3))
+    views.setOnClickPendingIntent(R.id.home_surfaces_source, Links.externalPending(context, Links.COINGECKO_API, 4))
 
     views.setTextViewText(
       R.id.home_surfaces_title,
@@ -127,15 +128,19 @@ internal object WatchdogWidget {
     views.setViewVisibility(R.id.home_surfaces_empty, if (empty == null) View.GONE else View.VISIBLE)
     if (empty != null) views.setTextViewText(R.id.home_surfaces_empty, empty)
 
+    val symbolCounts = state.rows.groupingBy { it.symbol.uppercase(Locale.US) }.eachCount()
     ROWS.forEachIndexed { index, ids ->
       val row = if (empty == null) state.rows.getOrNull(index) else null
       if (row == null) {
         views.setViewVisibility(ids.row, View.GONE)
         return@forEachIndexed
       }
+      val shortMint = if (row.mint.length > 9) "${row.mint.take(4)}…${row.mint.takeLast(4)}" else row.mint
+      val duplicateSymbol = (symbolCounts[row.symbol.uppercase(Locale.US)] ?: 0) > 1
+      val displaySymbol = if (duplicateSymbol) "${row.symbol} · $shortMint" else row.symbol
       views.setViewVisibility(ids.row, View.VISIBLE)
       views.setTextColor(ids.dot, verdictColor(row.verdict))
-      views.setTextViewText(ids.symbol, row.symbol)
+      views.setTextViewText(ids.symbol, displaySymbol)
       views.setTextViewText(ids.score, row.score?.toString() ?: "—")
       views.setTextViewText(ids.liquidity, "liq ${usd(row.liquidityUsd)}")
       views.setTextViewText(ids.change, "24h ${pct(row.change24hPct)}")
@@ -150,7 +155,7 @@ internal object WatchdogWidget {
       )
       views.setContentDescription(
         ids.row,
-        "${row.symbol}: ${verdictWords(row.verdict)}, score ${row.score ?: "unknown"}, liquidity ${usd(row.liquidityUsd)}, 24 hour change ${pct(row.change24hPct)}. Opens the X-Ray.",
+        "${row.symbol} ($shortMint): ${verdictWords(row.verdict)}, score ${row.score ?: "unknown"}, liquidity ${usd(row.liquidityUsd)}, 24 hour change ${pct(row.change24hPct)}. Opens the X-Ray.",
       )
       views.setOnClickPendingIntent(ids.row, Links.pending(context, Links.token(row.mint), 10 + index))
     }

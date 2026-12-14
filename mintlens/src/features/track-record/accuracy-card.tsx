@@ -95,7 +95,6 @@ function RateRow({ color, label, rate }: { color: string; label: string; rate: T
 function Body({ card, now }: { card: TrackCard; now: number }) {
   const { counts } = card
   const [choice, setChoice] = useState<Horizon | null>(null)
-  const [showAll, setShowAll] = useState(false)
   const horizon = choice ?? defaultHorizon(card)
   const hours = horizon === 'h72' ? 72 : 24
   const floorRow = card.headlineRows.find((r) => r.key === 'floor') ?? card.headlineRows[0]
@@ -103,6 +102,7 @@ function Body({ card, now }: { card: TrackCard; now: number }) {
   const floorRates = floorRow ? floorRow[horizon] : null
   const allRates = allRow ? allRow[horizon] : null
   const hasSplit = Boolean(floorRates?.caution && floorRates?.lowRisk)
+  const allHasSplit = Boolean(allRates?.caution && allRates?.lowRisk)
   const small = floorRates ? floorRates.highRisk.n < 30 || floorRates.others.n < 30 : false
   const due = firstOutcomesDue(card.collectionStartedAt)
   const method = card.method
@@ -133,7 +133,7 @@ function Body({ card, now }: { card: TrackCard; now: number }) {
             or its price.
           </Txt>
           <View style={styles.comparison}>
-            <Txt variant="bodyStrong">$5K+ liquidity at the verdict</Txt>
+            <Txt variant="bodyStrong">Future ≥90% drop · $5K+ pools at verdict</Txt>
             <RateRow color={colors.danger} label="High risk" rate={floorRates.highRisk} />
             {hasSplit && floorRates.caution && floorRates.lowRisk ? (
               <>
@@ -147,39 +147,32 @@ function Body({ card, now }: { card: TrackCard; now: number }) {
               {floorRates.all.n
                 ? `Overall ($5K+) · ${floorRates.all.k} of ${floorRates.all.n} collapsed (${floorRates.all.pct}%)`
                 : 'No measured outcomes in this group'}
+              {floorRates.lowRisk?.ci95
+                ? ` · Low risk (${floorRates.lowRisk.k}/${floorRates.lowRisk.n}) still has a ${floorRates.lowRisk.ci95[1]}% 95% upper bound and never guarantees safety.`
+                : ''}
             </Txt>
           </View>
           {allRates ? (
             <View style={styles.comparison}>
-              <Pressable
-                accessibilityRole="button"
-                hitSlop={6}
-                onPress={() => {
-                  haptic.tap()
-                  setShowAll((value) => !value)
-                }}
-                style={styles.disclosure}
-              >
-                <Txt style={{ flex: 1 }} variant="smallStrong">
-                  All liquidity levels (includes &lt;$5K pools)
-                </Txt>
-                <Ionicons color={colors.textMuted} name={showAll ? 'chevron-up' : 'chevron-down'} size={16} />
-              </Pressable>
-              {showAll ? (
+              <Txt variant="bodyStrong">All measured tokens (includes &lt;$5K &amp; unknown pools)</Txt>
+              <Txt variant="caption">
+                Two separate risks: pools under $5K or missing liquidity are flagged High risk because exiting now is
+                hard, even though inactive pools rarely drop another 90% and count as survived below.
+              </Txt>
+              <RateRow color={colors.danger} label="High risk" rate={allRates.highRisk} />
+              {allHasSplit && allRates.caution && allRates.lowRisk ? (
                 <>
-                  <Txt variant="caption">
-                    Pools already under $5K at first sight are mostly inactive and rarely fall another 90%, so they
-                    count as survived and pull the unconditioned High risk rate down.
-                  </Txt>
-                  <RateRow color={colors.danger} label="High risk" rate={allRates.highRisk} />
-                  <RateRow color={colors.cyan} label="Caution or Low risk" rate={allRates.others} />
-                  <Txt variant="caption">
-                    {allRates.all.n
-                      ? `Overall (all) · ${allRates.all.k} of ${allRates.all.n} collapsed (${allRates.all.pct}%)`
-                      : 'No measured outcomes in this group'}
-                  </Txt>
+                  <RateRow color={colors.caution} label="Caution" rate={allRates.caution} />
+                  <RateRow color={colors.safe} label="Low risk" rate={allRates.lowRisk} />
                 </>
-              ) : null}
+              ) : (
+                <RateRow color={colors.cyan} label="Caution or Low risk" rate={allRates.others} />
+              )}
+              <Txt variant="caption">
+                {allRates.all.n
+                  ? `Overall (all) · ${allRates.all.k} of ${allRates.all.n} collapsed (${allRates.all.pct}%)`
+                  : 'No measured outcomes in this group'}
+              </Txt>
             </View>
           ) : null}
           {small ? (
@@ -221,7 +214,8 @@ function Body({ card, now }: { card: TrackCard; now: number }) {
         {card.commitments.enabled
           ? `${card.commitments.confirmed} of ${card.commitments.hours} hourly records confirmed on devnet · `
           : ''}
-        CoinGecko data
+        Updated {card.generatedAt.slice(0, 16).replace('T', ' ')} UTC · Data provided by CoinGecko · On-chain data
+        provided by GeckoTerminal
       </Txt>
     </View>
   )
@@ -276,7 +270,6 @@ const styles = StyleSheet.create({
     borderTopColor: colors.border,
     paddingTop: space.md,
   },
-  disclosure: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   rateHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   dot: { width: 8, height: 8, borderRadius: 4 },
   track: { height: 8, borderRadius: 4, backgroundColor: colors.border, overflow: 'hidden' },

@@ -4,7 +4,7 @@ import { VERDICT_RANK } from './scoring.ts'
 import { seekerAlertLimit } from './seeker.ts'
 import { SKR_MINT, isSolanaAddress } from './solana.ts'
 import { getStore, type Store } from './store.ts'
-import { HttpError, fmtPrice, fmtUsd, num, randomId, round } from './util.ts'
+import { HttpError, fmtPrice, fmtUsd, num, randomId, round, shortAddress } from './util.ts'
 import { recentXRay } from './xray.ts'
 
 /*
@@ -381,6 +381,7 @@ export function evaluateReading(rule: AlertRule, reading: Reading, now: number):
   const triggered = rule.lastTriggeredAt ? Date.parse(rule.lastTriggeredAt) : Number.NaN
   const sinceTrigger = Number.isFinite(triggered) ? now - triggered : Number.POSITIVE_INFINITY
   const sym = rule.symbol
+  const tokenTag = `${sym} (${shortAddress(rule.mint)})`
   const quiet = (value: number | null, change: RuntimeFields | null = null): Evaluation => ({ value, event: null, change })
   const fire = (value: number, title: string, body: string, change: RuntimeFields): Evaluation => {
     const at = new Date(now).toISOString()
@@ -401,16 +402,16 @@ export function evaluateReading(rule: AlertRule, reading: Reading, now: number):
 
   switch (rule.type) {
     case 'PRICE_ABOVE':
-      return level(price, (v) => v >= t, (v) => v < t * (1 - PRICE_BAND), () => `${sym} above ${fmtPrice(t)}`, (v) => `${sym} is trading at ${fmtPrice(v)}.`)
+      return level(price, (v) => v >= t, (v) => v < t * (1 - PRICE_BAND), () => `${sym} above ${fmtPrice(t)}`, (v) => `${tokenTag} is trading at ${fmtPrice(v)}.`)
     case 'PRICE_BELOW':
-      return level(price, (v) => v <= t, (v) => v > t * (1 + PRICE_BAND), () => `${sym} below ${fmtPrice(t)}`, (v) => `${sym} is trading at ${fmtPrice(v)}.`)
+      return level(price, (v) => v <= t, (v) => v > t * (1 + PRICE_BAND), () => `${sym} below ${fmtPrice(t)}`, (v) => `${tokenTag} is trading at ${fmtPrice(v)}.`)
     case 'TOP10_ABOVE_PCT':
       return level(
         reading.xrayAt !== null ? reading.top10Pct : null,
         (v) => v >= t,
         (v) => v < t - TOP10_BAND_PTS,
         (v) => `${sym} whales now hold ${round(v, 1)}%`,
-        () => `The top 10 wallets crossed your ${t}% concentration limit.`,
+        () => `${tokenTag}: top 10 wallets crossed your ${t}% concentration limit.`,
       )
     case 'SELL_PRESSURE_ABOVE_PCT':
       return level(
@@ -418,20 +419,25 @@ export function evaluateReading(rule: AlertRule, reading: Reading, now: number):
         (v) => v >= t,
         (v) => v < t - SELL_BAND_PTS,
         () => `${sym} is being dumped`,
-        (v) => `${Math.round(v)}% of recent trades are sells (your limit: ${t}%).`,
+        (v) => `${tokenTag}: ${Math.round(v)}% of recent trades are sells (your limit: ${t}%).`,
       )
     case 'LIQUIDITY_DROP_PCT': {
       const liquidity = reading.at !== null ? reading.liquidityUsd : null
       if (liquidity === null) return quiet(null)
       const base = rule.baseline.liquidityUsd
+      if (base === null || base <= 0) {
+        // Wait for the first positive liquidity reading before arming a valid baseline.
+        if (liquidity <= 0) return quiet(null)
+        return quiet(0, { baseline: { ...rule.baseline, liquidityUsd: liquidity }, armed: true })
+      }
       const rebase: RuntimeFields = { baseline: { ...rule.baseline, liquidityUsd: liquidity }, armed: true }
-      // Nothing to measure from yet, or a rule that fired before re-arming existed: measure from here.
-      if (base === null || base <= 0 || !armed) return quiet(0, rebase)
+      // A rule that fired before re-arming existed: measure from here.
+      if (!armed) return quiet(0, rebase)
       const drop = round(((base - liquidity) / base) * 100, 2)
       if (drop >= t) {
         if (sinceTrigger < COOLDOWN_MS) return quiet(drop)
         // The new level is the baseline: the same drop is reported once, a further drop again.
-        return fire(drop, `${sym} liquidity down ${Math.round(drop)}%`, `Liquidity fell from ${fmtUsd(base)} to ${fmtUsd(liquidity)}. This is how rug pulls start.`, rebase)
+        return fire(drop, `${sym} liquidity down ${Math.round(drop)}%`, `${tokenTag} liquidity fell from ${fmtUsd(base)} to ${fmtUsd(liquidity)}. This is how rug pulls start.`, rebase)
       }
       // Liquidity that grew is the level to defend now: a later pull is measured from the top.
       if (liquidity >= base * LIQUIDITY_RATCHET) return quiet(drop, rebase)
@@ -449,10 +455,13 @@ export function evaluateReading(rule: AlertRule, reading: Reading, now: number):
       if (value > VERDICT_RANK[base]) {
         if (sinceTrigger < COOLDOWN_MS) return quiet(value)
         const summary = reading.summary ? ` ${reading.summary}` : ''
-        return fire(value, `${sym} risk got worse`, `MintLens verdict moved from ${VERDICT_LABEL[base]} to ${VERDICT_LABEL[verdict]}.${summary}`, rebase)
+        return fire(value, `${sym} risk got worse`, `${tokenTag} verdict moved from ${VERDICT_LABEL[base]} to ${VERDICT_LABEL[verdict]}.${summary}`, rebase)
       }
-      // Recovered on a complete scan, a while after the alert: watch for the next turn for the worse.
-      if (value < VERDICT_RANK[base] && reading.complete && rule.lastTriggeredAt !== null && sinceTrigger >= VERDICT_RECOVERY_MS) return quiet(value, rebase)
+      // Recovered on a complete scan after the recovery window (measured from last trigger, or from creation for
+      // legacy High-risk rules that never fired): rebase lower so a later turn for the worse will alert.
+      const refAt = rule.lastTriggeredAt ? Date.parse(rule.lastTriggeredAt) : Date.parse(rule.createdAt)
+      const sinceRef = Number.isFinite(refAt) ? now - refAt : Number.POSITIVE_INFINITY
+      if (value < VERDICT_RANK[base] && reading.complete && sinceRef >= VERDICT_RECOVERY_MS) return quiet(value, rebase)
       return quiet(value)
     }
   }
@@ -525,15 +534,58 @@ export async function alertLimit(ctx: Ctx, wallet: string): Promise<number> {
   return limit
 }
 
+/** Flags a stored rule that cannot currently fire (e.g. a legacy VERDICT_WORSENS rule starting at High risk). */
+export function ineffectiveReasonFor(rule: Pick<AlertRule, 'type' | 'baseline' | 'lastTriggeredAt'>): string | null {
+  if (rule.type === 'VERDICT_WORSENS' && rule.baseline.verdict === 'DANGER' && rule.lastTriggeredAt === null) {
+    return 'Already rated High risk — "Verdict gets worse" cannot trigger unless risk improves first. Replace with a liquidity or price alert.'
+  }
+  return null
+}
+
+/** Flags an enabled rule waiting for its first valid baseline reading before it can protect. */
+export function pendingBaselineReasonFor(rule: Pick<AlertRule, 'type' | 'baseline'>): string | null {
+  if (rule.type === 'LIQUIDITY_DROP_PCT' && (rule.baseline.liquidityUsd === null || rule.baseline.liquidityUsd <= 0)) {
+    return 'Waiting for first positive liquidity reading — not protecting yet. Use a price alert for immediate coverage.'
+  }
+  return null
+}
+
 export async function listAlerts(ctx: Ctx, wallet: string): Promise<AlertsResponse> {
   const store = getStore(ctx.env)
   const [stored, events, known] = await Promise.all([guarded('rule read', () => readRules(store, wallet)), loadEvents(store, wallet), alertLimit(ctx, wallet).catch(() => null)])
   await touchSeen(store, wallet, stored)
   const snapshot = await loadSnapshot(store)
-  const alerts = stored.rules.map((rule) => withLatest(rule, latestReading(rule.mint, snapshot)))
+  const alerts = stored.rules.map((rule) => {
+    const merged = withLatest(rule, latestReading(rule.mint, snapshot))
+    const reason = ineffectiveReasonFor(merged)
+    const pending = pendingBaselineReasonFor(merged)
+    return {
+      ...merged,
+      ...(reason ? { ineffectiveReason: reason } : {}),
+      ...(pending ? { pendingBaselineReason: pending } : {}),
+    }
+  })
   // Display only: when the chain cannot be read, show the last limit seen, or what the stored watchdogs imply.
   const limit = known ?? recall<number>(`alert-limit:${wallet}`) ?? (alerts.length > FREE_ALERT_LIMIT ? SKR_ALERT_LIMIT : FREE_ALERT_LIMIT)
-  return { wallet, limit, alerts, events }
+  const marketCheckMinutes = Math.round(CRON_INTERVAL_MS / 60_000)
+  const deepScanMinutes = Math.round((CRON_INTERVAL_MS * SCAN_EVERY_ROUNDS) / 60_000)
+  const enabledAlerts = alerts.filter((rule) => rule.enabled)
+  const queuedDeepScanMints = unique(enabledAlerts.filter((rule) => SCAN_TYPES.has(rule.type)).map((rule) => rule.mint)).length
+  const latestCheckedMs = enabledAlerts.reduce<number | null>((latest, rule) => {
+    const t = rule.lastCheckedAt ? Date.parse(rule.lastCheckedAt) : Number.NaN
+    if (!Number.isFinite(t)) return latest
+    return latest === null || t > latest ? t : latest
+  }, null)
+  const schedule = {
+    marketCheckMinutes,
+    deepScanMinutes,
+    deepScansPerRound: CRON_SCANS_PER_ROUND,
+    queuedDeepScanMints,
+    estimatedDeepScanMinutes: queuedDeepScanMints === 0 ? 0 : Math.ceil(queuedDeepScanMints / CRON_SCANS_PER_ROUND) * deepScanMinutes,
+    sharedDeepScanBudget: true,
+    lastSuccessfulCheckAt: latestCheckedMs !== null ? new Date(latestCheckedMs).toISOString() : null,
+  }
+  return { wallet, limit, alerts, events, schedule }
 }
 
 function validateThreshold(type: AlertType, threshold: unknown): number {
@@ -544,9 +596,12 @@ function validateThreshold(type: AlertType, threshold: unknown): number {
   return value
 }
 
-/** A watchdog whose condition already holds would fire at once and then never again: say so instead. */
-function alreadyMet(type: AlertType, threshold: number, reading: Reading, sym: string): string | null {
-  const { priceUsd: price, top10Pct: top10, sellPct: sells } = reading
+/** A watchdog whose condition already holds would fire at once or never trigger: say so instead. */
+function alreadyMet(type: AlertType, threshold: number, reading: Reading, sym: string, mint: string): string | null {
+  const { priceUsd: price, top10Pct: top10, sellPct: sells, verdict } = reading
+  if (type === 'VERDICT_WORSENS' && verdict === 'DANGER') {
+    return `${sym} (${shortAddress(mint)}) is already rated High risk, so "Verdict gets worse" cannot trigger. Monitor liquidity drops or price instead.`
+  }
   if (type === 'PRICE_ABOVE' && price !== null && price >= threshold) return `${sym} is already above ${fmtPrice(threshold)} (now ${fmtPrice(price)}). Pick a higher price.`
   if (type === 'PRICE_BELOW' && price !== null && price <= threshold) return `${sym} is already below ${fmtPrice(threshold)} (now ${fmtPrice(price)}). Pick a lower price.`
   if (type === 'TOP10_ABOVE_PCT' && top10 !== null && top10 >= threshold) return `The top 10 wallets already hold ${round(top10, 1)}% of ${sym}. Pick a limit above that.`
@@ -576,7 +631,7 @@ export async function createAlert(ctx: Ctx, wallet: string, body: { mint?: unkno
   if (!xray) throw new HttpError(404, 'Token not found', 'not_found')
   const reading = readingFromXRay(xray)
   rememberReading(mint, reading)
-  const met = alreadyMet(type, threshold, reading, xray.token.symbol)
+  const met = alreadyMet(type, threshold, reading, xray.token.symbol, mint)
   if (met) throw new HttpError(409, met, 'condition_already_met')
 
   const now = Date.now()
@@ -644,14 +699,14 @@ export async function checkAlerts(ctx: Ctx, wallet: string): Promise<AlertCheckR
   return { checkedAt: new Date().toISOString(), checked: settled.checked, events: settled.events }
 }
 
-/** Events raised since `since` (ISO) — polled by the app's background task. */
+/** Events raised at or after `since` (ISO) — polled by the app's background task with an overlap window and deduplicated by ID. */
 export async function eventsSince(ctx: Ctx, wallet: string, since: string | null): Promise<AlertCheckResponse> {
   const events = await loadEvents(getStore(ctx.env), wallet)
   const cutoff = since ? Date.parse(since) : Number.NaN
   return {
     checkedAt: new Date().toISOString(),
     checked: 0,
-    events: Number.isFinite(cutoff) ? events.filter((e) => Date.parse(e.at) > cutoff) : events,
+    events: Number.isFinite(cutoff) ? events.filter((e) => Date.parse(e.at) >= cutoff) : events,
   }
 }
 
@@ -684,7 +739,7 @@ export async function sendTestAlert(ctx: Ctx, wallet: string, body: { mint?: unk
     symbol,
     type: 'LIQUIDITY_DROP_PCT',
     title: `Test alert: ${symbol} watchdog`,
-    body: 'This is what a MintLens rug-watch alert looks like. Tap to open the X-Ray.',
+    body: `${symbol} (${shortAddress(mint)}) — This is what a MintLens rug-watch alert looks like. Tap to open the X-Ray.`,
     value: null,
     verdict,
     at: new Date().toISOString(),

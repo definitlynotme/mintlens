@@ -30,7 +30,7 @@ import type { AlertEvent, AlertRule, AlertsResponse } from '@/lib/api/contract'
 import { useAlerts, useWalletAudit } from '@/lib/api/hooks'
 import { USDC_MINT, WSOL_MINT } from '@/lib/config'
 import { describeError } from '@/lib/errors'
-import { fmtPrice, fmtShare, fmtUsd, timeAgo } from '@/lib/format'
+import { fmtPrice, fmtShare, fmtUsd, shortAddress, timeAgo } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
 import { useScreenFocused, useTicker } from '@/lib/hooks'
 import { notificationsAllowed, notifyEvent, pollAlerts, requestNotifications } from '@/lib/notifications'
@@ -47,6 +47,42 @@ const RULE_ICON: Record<AlertRule['type'], IconName> = {
   VERDICT_WORSENS: 'shield-half',
 }
 
+const DEEP_SCAN_TYPES: ReadonlySet<AlertRule['type']> = new Set([
+  'TOP10_ABOVE_PCT',
+  'SELL_PRESSURE_ABOVE_PCT',
+  'VERDICT_WORSENS',
+])
+
+function ineffectiveReasonOf(rule: AlertRule): string | null {
+  if (rule.ineffectiveReason) return rule.ineffectiveReason
+  if (rule.type === 'VERDICT_WORSENS' && rule.baseline.verdict === 'DANGER' && rule.lastTriggeredAt === null) {
+    return 'Already High risk — "Verdict gets worse" cannot trigger unless risk improves. Replace with a liquidity or price alert.'
+  }
+  return null
+}
+
+function pendingBaselineOf(rule: AlertRule): string | null {
+  if (rule.pendingBaselineReason) return rule.pendingBaselineReason
+  if (rule.type === 'LIQUIDITY_DROP_PCT' && (rule.baseline.liquidityUsd === null || rule.baseline.liquidityUsd <= 0)) {
+    return 'Waiting for first positive liquidity reading — not protecting yet. Use a price alert for immediate coverage.'
+  }
+  return null
+}
+
+function isRuleDelayed(rule: AlertRule, now: number, estimatedDeepMinutes: number): boolean {
+  if (!rule.enabled) return false
+  const deep = DEEP_SCAN_TYPES.has(rule.type)
+  const thresholdMs = deep ? Math.max(45, estimatedDeepMinutes + 30) * 60_000 : 20 * 60_000
+  const ref = rule.lastCheckedAt ? Date.parse(rule.lastCheckedAt) : Date.parse(rule.createdAt)
+  return Number.isFinite(ref) && now - ref > thresholdMs
+}
+
+function formatDurationMinutes(minutes: number): string {
+  if (minutes < 60) return `~${minutes}m`
+  const hours = Math.round((minutes / 60) * 10) / 10
+  return `~${hours}h`
+}
+
 const SKIP_WALLET_SUGGESTIONS: ReadonlySet<string> = new Set([
   WSOL_MINT,
   USDC_MINT,
@@ -60,7 +96,9 @@ function describeRule(rule: AlertRule): string {
     case 'PRICE_BELOW':
       return `Price falls below ${fmtPrice(rule.threshold)}`
     case 'LIQUIDITY_DROP_PCT':
-      return `Liquidity drops ${rule.threshold}% from ${fmtUsd(rule.baseline.liquidityUsd)}`
+      return rule.baseline.liquidityUsd !== null && rule.baseline.liquidityUsd > 0
+        ? `Liquidity drops ${rule.threshold}% from ${fmtUsd(rule.baseline.liquidityUsd)}`
+        : `Liquidity drops ${rule.threshold}% (waiting for first valid reading)`
     case 'TOP10_ABOVE_PCT':
       return `Top-10 holders exceed ${rule.threshold}%`
     case 'SELL_PRESSURE_ABOVE_PCT':
@@ -214,7 +252,7 @@ export default function AlertsScreen() {
     if (!session.token) return
     haptic.medium()
     Alert.alert(
-      `Delete the ${rule.symbol} watchdog?`,
+      `Delete the ${rule.symbol} (${shortAddress(rule.mint, 4)}) watchdog?`,
       `${describeRule(rule)}. MintLens stops checking it, and it cannot be undone.`,
       [
         { text: 'Cancel', style: 'cancel' },
@@ -310,6 +348,27 @@ export default function AlertsScreen() {
   // A rule that fired waits for its condition to clear before it can fire again: on, but not armed.
   const live = (data?.alerts ?? []).filter((rule) => rule.enabled)
   const fired = live.filter((rule) => rule.armed === false).length
+  const pendingBaselineCount = live.filter((rule) => pendingBaselineOf(rule) !== null).length
+  const activeArmedCount = Math.max(0, live.length - fired - pendingBaselineCount)
+  const ineffectiveRules = (data?.alerts ?? []).filter((rule) => ineffectiveReasonOf(rule) !== null)
+  const deepScanMints = new Set(live.filter((rule) => DEEP_SCAN_TYPES.has(rule.type)).map((rule) => rule.mint)).size
+  const schedule = data?.schedule ?? {
+    marketCheckMinutes: 5,
+    deepScanMinutes: 15,
+    deepScansPerRound: 2,
+    queuedDeepScanMints: deepScanMints,
+    estimatedDeepScanMinutes: deepScanMints === 0 ? 0 : Math.ceil(deepScanMints / 2) * 15,
+    sharedDeepScanBudget: true,
+    lastSuccessfulCheckAt: null,
+  }
+  const latestCheckedMs = live.reduce<number | null>((latest, rule) => {
+    const t = rule.lastCheckedAt ? Date.parse(rule.lastCheckedAt) : Number.NaN
+    if (!Number.isFinite(t)) return latest
+    return latest === null || t > latest ? t : latest
+  }, null)
+  const serverLastCheckMs = schedule.lastSuccessfulCheckAt ? Date.parse(schedule.lastSuccessfulCheckAt) : Number.NaN
+  const lastSuccessfulCheckMs = Number.isFinite(serverLastCheckMs) ? serverLastCheckMs : latestCheckedMs
+  const delayedCount = live.filter((rule) => isRuleDelayed(rule, now, schedule.estimatedDeepScanMinutes)).length
 
   return (
     <Screen glow={colors.violet}>
@@ -368,15 +427,52 @@ export default function AlertsScreen() {
               />
             ) : null}
 
+            {ineffectiveRules.length > 0 ? (
+              <Notice
+                icon="warning"
+                message={`${ineffectiveRules.length} watchdog ${ineffectiveRules.length === 1 ? 'rule' : 'rules'} cannot trigger because the token is already High risk. Tap Reset rule below to switch to liquidity or price monitoring.`}
+                tone={colors.danger}
+              />
+            ) : null}
+
             <Card>
               <SectionHeader
                 hint={
                   data
-                    ? `${live.length - fired} armed${fired > 0 ? ` · ${fired} triggered` : ''} · checked by the MintLens API every few minutes`
+                    ? `${activeArmedCount} active${pendingBaselineCount > 0 ? ` · ${pendingBaselineCount} waiting for baseline` : ''}${fired > 0 ? ` · ${fired} triggered` : ''}${lastSuccessfulCheckMs !== null ? ` · last checked ${timeAgo(lastSuccessfulCheckMs, now)}` : live.length > 0 ? ' · awaiting first check' : ''}`
                     : undefined
+                }
+                right={
+                  <Tag
+                    color={canNotify ? colors.safe : colors.caution}
+                    icon={canNotify ? 'notifications' : 'notifications-off'}
+                    label={canNotify ? 'Alerts on' : 'Alerts off'}
+                  />
                 }
                 title="Your watchdogs"
               />
+              {data ? (
+                <View style={styles.cadenceBox}>
+                  <Txt variant="caption">
+                    Market rules check ~every {schedule.marketCheckMinutes}m. Deep X-Ray rules share a server budget of{' '}
+                    {schedule.deepScansPerRound} tokens every {schedule.deepScanMinutes}m across active wallets
+                    {schedule.queuedDeepScanMints > 0
+                      ? ` (min. ${formatDurationMinutes(schedule.estimatedDeepScanMinutes)} rotation for ${schedule.queuedDeepScanMints} queued here; longer under load)`
+                      : ''}
+                    , plus Android background delay (15m+).
+                  </Txt>
+                  <Txt style={{ marginTop: 4 }} variant="caption">
+                    Last successful server check:{' '}
+                    {lastSuccessfulCheckMs !== null ? timeAgo(lastSuccessfulCheckMs, now) : 'none recorded yet'}
+                  </Txt>
+                  {delayedCount > 0 ? (
+                    <Txt color={colors.caution} style={{ marginTop: 4 }} variant="caption">
+                      {delayedCount} active {delayedCount === 1 ? 'rule has' : 'rules have'} not updated on schedule —
+                      tap Check now to refresh.
+                    </Txt>
+                  ) : null}
+                </View>
+              ) : null}
               {alerts.isPending ? (
                 <View style={{ gap: 12 }}>
                   <Skeleton height={46} />
@@ -396,6 +492,10 @@ export default function AlertsScreen() {
                 data.alerts.map((rule, index) => {
                   const on = flipping[rule.id] ?? rule.enabled
                   const waiting = rule.enabled && rule.armed === false
+                  const invalid = ineffectiveReasonOf(rule)
+                  const pendingBaseline = pendingBaselineOf(rule)
+                  const delayed = isRuleDelayed(rule, now, schedule.estimatedDeepScanMinutes)
+                  const shortMint = shortAddress(rule.mint, 4)
                   return (
                     <View key={rule.id}>
                       {index > 0 ? <Divider /> : null}
@@ -408,22 +508,73 @@ export default function AlertsScreen() {
                           <TokenAvatar size={40} symbol={rule.symbol} uri={rule.imageUrl} />
                           <View style={styles.ruleBadge}>
                             <Ionicons
-                              color={waiting ? colors.caution : colors.mint}
+                              color={
+                                invalid ? colors.danger : pendingBaseline || waiting ? colors.caution : colors.mint
+                              }
                               name={RULE_ICON[rule.type]}
                               size={11}
                             />
                           </View>
                         </View>
-                        <View style={{ flex: 1, minWidth: 0 }}>
+                        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                           <View style={styles.ruleTitle}>
                             <Txt numberOfLines={1} style={{ flexShrink: 1 }} variant="bodyStrong">
                               {rule.symbol}
                             </Txt>
-                            {waiting ? <Tag color={colors.caution} icon="notifications" label="Triggered" /> : null}
+                            <Txt color={colors.textMuted} variant="mono">
+                              {shortMint}
+                            </Txt>
+                            {invalid ? <Tag color={colors.danger} icon="warning" label="Needs reset" /> : null}
+                            {!invalid && pendingBaseline ? (
+                              <Tag color={colors.caution} icon="hourglass-outline" label="Waiting for baseline" />
+                            ) : null}
+                            {!invalid && !pendingBaseline && waiting ? (
+                              <Tag color={colors.caution} icon="notifications" label="Triggered" />
+                            ) : null}
+                            {!invalid && delayed ? <Tag color={colors.caution} icon="time" label="Delayed" /> : null}
                           </View>
                           <Txt numberOfLines={2} variant="small">
                             {describeRule(rule)}
                           </Txt>
+                          {invalid ? (
+                            <View style={styles.invalidRow}>
+                              <Txt color={colors.danger} style={{ flex: 1 }} variant="caption">
+                                {invalid}
+                              </Txt>
+                              <Pressable
+                                accessibilityLabel={`Reset watchdog rule for ${rule.symbol} ${shortMint}`}
+                                accessibilityRole="button"
+                                hitSlop={8}
+                                onPress={() => {
+                                  haptic.tap()
+                                  openToken(rule.mint, 'watch')
+                                }}
+                              >
+                                <Txt color={colors.mint} variant="smallStrong">
+                                  Reset rule
+                                </Txt>
+                              </Pressable>
+                            </View>
+                          ) : pendingBaseline ? (
+                            <View style={styles.invalidRow}>
+                              <Txt color={colors.caution} style={{ flex: 1 }} variant="caption">
+                                {pendingBaseline}
+                              </Txt>
+                              <Pressable
+                                accessibilityLabel={`Add price alert for ${rule.symbol} ${shortMint}`}
+                                accessibilityRole="button"
+                                hitSlop={8}
+                                onPress={() => {
+                                  haptic.tap()
+                                  openToken(rule.mint, 'watch')
+                                }}
+                              >
+                                <Txt color={colors.mint} variant="smallStrong">
+                                  Price alert
+                                </Txt>
+                              </Pressable>
+                            </View>
+                          ) : null}
                           <Txt numberOfLines={waiting ? 2 : 1} variant="caption">
                             {[
                               describeValue(rule),
@@ -440,7 +591,7 @@ export default function AlertsScreen() {
                           </Txt>
                         </View>
                         <Switch
-                          accessibilityLabel={`${rule.symbol} watchdog ${on ? 'on' : 'paused'}`}
+                          accessibilityLabel={`${rule.symbol} ${shortMint} watchdog ${on ? 'on' : 'paused'}`}
                           onValueChange={() => toggle(rule)}
                           thumbColor={on ? colors.mint : colors.textMuted}
                           trackColor={{ false: colors.cardAlt, true: alpha(colors.mint, 0.35) }}
@@ -472,11 +623,13 @@ export default function AlertsScreen() {
                 <View style={styles.wrap}>
                   {walletHoldings.map((holding) => {
                     const risky = holding.flags.some((flag) => flag !== 'ok' && flag !== 'unpriced')
+                    const shortMint = shortAddress(holding.mint, 4)
                     return (
                       <Chip
+                        accessibilityLabel={`Watch ${holding.symbol} ending in ${holding.mint.slice(-4)}`}
                         icon={risky ? 'warning-outline' : 'add'}
                         key={holding.mint}
-                        label={holding.symbol}
+                        label={`${holding.symbol} · ${shortMint}`}
                         onPress={() => openToken(holding.mint, 'watch')}
                         tone={risky ? colors.danger : colors.cyan}
                       />
@@ -492,15 +645,19 @@ export default function AlertsScreen() {
                   Watch a token you scanned
                 </Txt>
                 <View style={styles.wrap}>
-                  {suggestions.map((scan) => (
-                    <Chip
-                      icon="add"
-                      key={scan.mint}
-                      label={scan.symbol}
-                      onPress={() => openToken(scan.mint, 'watch')}
-                      tone={verdictColor(scan.verdict)}
-                    />
-                  ))}
+                  {suggestions.map((scan) => {
+                    const shortMint = shortAddress(scan.mint, 4)
+                    return (
+                      <Chip
+                        accessibilityLabel={`Watch ${scan.symbol} (${shortMint}), ${verdictLabel(scan.verdict)}`}
+                        icon={scan.verdict === 'DANGER' ? 'warning-outline' : 'add'}
+                        key={scan.mint}
+                        label={`${scan.symbol} · ${shortMint}`}
+                        onPress={() => openToken(scan.mint, 'watch')}
+                        tone={verdictColor(scan.verdict)}
+                      />
+                    )
+                  })}
                 </View>
               </View>
             ) : null}
@@ -562,7 +719,7 @@ export default function AlertsScreen() {
                       />
                       <View style={{ flex: 1, minWidth: 0 }}>
                         <Txt numberOfLines={1} variant="smallStrong">
-                          {event.title}
+                          {event.title} · {shortAddress(event.mint, 4)}
                         </Txt>
                         <Txt numberOfLines={2} variant="caption">
                           {event.body}
@@ -600,7 +757,17 @@ const styles = StyleSheet.create({
     borderColor: alpha(colors.mint, 0.35),
   },
   rule: { flexDirection: 'row', alignItems: 'center', gap: space.md, paddingVertical: 10 },
-  ruleTitle: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  ruleTitle: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  cadenceBox: {
+    marginBottom: space.sm,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: colors.cardAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  invalidRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 2 },
   ruleBadge: {
     position: 'absolute',
     right: -4,

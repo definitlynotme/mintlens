@@ -230,15 +230,18 @@ export function Hero({ xray }: { xray: XRayResponse }) {
         </View>
       </View>
 
-      <View style={{ alignItems: 'center', marginTop: space.md }}>
-        <VerdictGauge score={risk.score} verdict={risk.verdict} />
+      <View style={{ alignItems: 'center', marginTop: space.sm }}>
+        <VerdictGauge score={risk.score} size={148} verdict={risk.verdict} />
       </View>
 
-      <Txt style={{ textAlign: 'center', marginTop: space.sm }} variant="h2">
+      <Txt style={{ textAlign: 'center', marginTop: space.xs }} variant="h2">
         {risk.headline}
       </Txt>
       <Txt style={{ textAlign: 'center', marginTop: 4 }} variant="body">
         {risk.summary}
+      </Txt>
+      <Txt color={colors.textMuted} style={{ textAlign: 'center', marginTop: 4 }} variant="caption">
+        Score 0–100: 75+ Low risk · 45–74 Caution · &lt;45 or deal-breaker High risk.
       </Txt>
       {risk.trusted === true ? (
         // The rule that applied, not praise. The second sentence names the issuer powers it still has, if any: why a

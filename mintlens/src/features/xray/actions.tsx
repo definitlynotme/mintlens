@@ -23,7 +23,7 @@ import {
   type StampCluster,
 } from '@/features/wallet/util/execute-stamp'
 import { api, ApiError } from '@/lib/api/client'
-import { ATTRIBUTION, type AlertType, type XRayResponse } from '@/lib/api/contract'
+import { ATTRIBUTION, type AlertType, type LookalikeToken, type XRayResponse } from '@/lib/api/contract'
 import { useHealth } from '@/lib/api/hooks'
 import { apiBase } from '@/lib/config'
 import { describeError, isUserCancel, type Problem } from '@/lib/errors'
@@ -41,30 +41,39 @@ interface RuleOption {
   icon: IconName
   title: string
   hint: string
+  disabled?: boolean
   presets: { label: string; value: number }[]
 }
 
 function ruleOptions(xray: XRayResponse): RuleOption[] {
   const price = xray.market.priceUsd
+  const liquidity = xray.market.liquidityUsd
+  const hasPositiveLiquidity = liquidity !== null && liquidity > 0
   const top10 = xray.holders.top10Pct
+  const alreadyHigh = xray.risk.verdict === 'DANGER'
   const options: RuleOption[] = [
-    {
-      type: 'VERDICT_WORSENS',
-      icon: 'shield-half',
-      title: 'Verdict gets worse',
-      hint: 'The moment the X-Ray drops a level',
-      presets: [],
-    },
     {
       type: 'LIQUIDITY_DROP_PCT',
       icon: 'water',
       title: 'Liquidity is pulled',
-      hint: 'Liquidity falls by this much from now',
+      hint: hasPositiveLiquidity
+        ? 'Liquidity falls by this much from now (checked ~every 5 min)'
+        : 'No positive liquidity reported yet — waits for first valid reading before protecting',
       presets: [
         { label: '−10%', value: 10 },
         { label: '−25%', value: 25 },
         { label: '−50%', value: 50 },
       ],
+    },
+    {
+      type: 'VERDICT_WORSENS',
+      icon: 'shield-half',
+      title: 'Verdict gets worse',
+      hint: alreadyHigh
+        ? 'Unavailable — already rated High risk. Monitor liquidity or price instead.'
+        : 'When a scheduled X-Ray scan drops a verdict level',
+      disabled: alreadyHigh,
+      presets: [],
     },
   ]
   if (price && price > 0) {
@@ -122,17 +131,29 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
   const notify = useNotify()
   const queryClient = useQueryClient()
   const options = ruleOptions(xray)
-  const [type, setType] = useState<AlertType>('VERDICT_WORSENS')
+  const hasPositiveLiquidity = xray.market.liquidityUsd !== null && xray.market.liquidityUsd > 0
+  const hasPositivePrice = xray.market.priceUsd !== null && xray.market.priceUsd > 0
+  // Default to liquidity-pull monitoring when a positive baseline exists; otherwise prefer price drop for immediate coverage.
+  const defaultType: AlertType = hasPositiveLiquidity
+    ? 'LIQUIDITY_DROP_PCT'
+    : hasPositivePrice
+      ? 'PRICE_BELOW'
+      : 'LIQUIDITY_DROP_PCT'
+  const [type, setType] = useState<AlertType>(defaultType)
   const [presetIndex, setPresetIndex] = useState(1)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<Problem | null>(null)
   // The API's answer when this exact watchdog exists, or the line is already crossed (with today's value).
   const [answer, setAnswer] = useState<{ message: string; exists: boolean } | null>(null)
 
-  const selected = options.find((option) => option.type === type) ?? options[0]
-  const preset = selected.presets[Math.min(presetIndex, selected.presets.length - 1)]
+  const enabledOptions = options.filter((option) => !option.disabled)
+  const selected = enabledOptions.find((option) => option.type === type) ?? enabledOptions[0] ?? options[0]
+  const waitingForLiquidityBaseline = selected.type === 'LIQUIDITY_DROP_PCT' && !hasPositiveLiquidity
+  const preset = selected.presets[Math.min(presetIndex, Math.max(0, selected.presets.length - 1))]
+  const shortMint = shortAddress(xray.mint, 4)
 
   async function create() {
+    if (selected.disabled) return
     setBusy(true)
     setError(null)
     setAnswer(null)
@@ -158,8 +179,17 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
       const allowed = await requestNotifications()
       await queryClient.invalidateQueries({ queryKey: ['alerts'] })
       onClose()
-      if (allowed) notify.success('Watchdog armed', `${xray.token.symbol}: ${selected.title.toLowerCase()}`)
-      else notify.warning('Watchdog armed, notifications off', 'Allow notifications for MintLens to be alerted.')
+      if (!allowed)
+        notify.warning(
+          'Watchdog saved, notifications off',
+          `Allow notifications for MintLens to be alerted about ${xray.token.symbol} (${shortMint}).`,
+        )
+      else if (waitingForLiquidityBaseline)
+        notify.info(
+          'Waiting for first liquidity reading',
+          `${xray.token.symbol} (${shortMint}) will start protecting once positive liquidity is reported.`,
+        )
+      else notify.success('Watchdog armed', `${xray.token.symbol} (${shortMint}): ${selected.title.toLowerCase()}`)
     } catch (failure) {
       if (!session.isConnected && failure != null && $seekerConnectFailure.get() === failure) {
         onClose()
@@ -176,15 +206,18 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
   return (
     <Sheet
       onClose={onClose}
-      subtitle={`Get a notification the moment ${xray.token.symbol} changes.`}
-      title="Set a watchdog"
+      subtitle={`${shortMint} · ${xray.token.verified ? 'CoinGecko listed' : 'Unlisted'} · ${verdictLabel(xray.risk.verdict)} ${xray.risk.score}/100`}
+      title={`Set a watchdog · ${xray.token.symbol}`}
       visible={visible}
     >
       <View style={{ gap: 8 }}>
         {options.map((option) => {
-          const active = option.type === selected.type
+          const disabled = option.disabled === true
+          const active = !disabled && option.type === selected.type
           return (
             <Pressable
+              accessibilityState={{ disabled, selected: active }}
+              disabled={disabled}
               key={option.type}
               onPress={() => {
                 haptic.tap()
@@ -192,18 +225,24 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
                 setPresetIndex(1)
                 setAnswer(null)
               }}
-              style={[styles.rule, active && styles.ruleActive]}
+              style={[styles.rule, active && styles.ruleActive, disabled && styles.ruleDisabled]}
             >
               <View style={[styles.ruleIcon, active && { backgroundColor: alpha(colors.mint, 0.16) }]}>
-                <Ionicons color={active ? colors.mint : colors.textSecondary} name={option.icon} size={18} />
+                <Ionicons
+                  color={disabled ? colors.textFaint : active ? colors.mint : colors.textSecondary}
+                  name={option.icon}
+                  size={18}
+                />
               </View>
               <View style={{ flex: 1, minWidth: 0 }}>
-                <Txt variant="bodyStrong">{option.title}</Txt>
+                <Txt color={disabled ? colors.textMuted : undefined} variant="bodyStrong">
+                  {option.title}
+                </Txt>
                 <Txt variant="caption">{option.hint}</Txt>
               </View>
               <Ionicons
-                color={active ? colors.mint : colors.textFaint}
-                name={active ? 'radio-button-on' : 'radio-button-off'}
+                color={disabled ? colors.textFaint : active ? colors.mint : colors.textFaint}
+                name={disabled ? 'ban-outline' : active ? 'radio-button-on' : 'radio-button-off'}
                 size={20}
               />
             </Pressable>
@@ -227,6 +266,17 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
         </View>
       ) : null}
 
+      {waitingForLiquidityBaseline ? (
+        <Notice
+          icon="hourglass-outline"
+          message={
+            hasPositivePrice
+              ? 'No positive liquidity is reported yet, so this rule waits for the first positive reading before protecting. Choose Price falls below for immediate coverage.'
+              : 'No positive liquidity is reported yet, so this rule waits for the first positive reading before protecting.'
+          }
+          tone={colors.caution}
+        />
+      ) : null}
       {answer ? (
         <Notice
           icon={answer.exists ? 'checkmark-circle' : 'information-circle'}
@@ -245,6 +295,7 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
       ) : null}
 
       <Button
+        disabled={selected.disabled}
         full
         icon="notifications"
         label={
@@ -259,7 +310,8 @@ export function WatchSheet({ onClose, visible, xray }: { onClose: () => void; vi
         size="lg"
       />
       <Txt style={{ textAlign: 'center' }} variant="caption">
-        Watchdogs belong to your wallet through Sign In With Solana. No account, no email, nothing to pay.
+        Price &amp; liquidity check ~every 5 min; full X-Ray rules share a 2 tokens/15 min server rotation across active
+        wallets (min. 15 min), plus Android background delay. No account, nothing to pay.
       </Txt>
     </Sheet>
   )
@@ -492,7 +544,7 @@ function VerdictCard({ xray }: { xray: XRayResponse }) {
             {xray.token.symbol}
           </Txt>
           <Txt numberOfLines={1} variant="caption">
-            {xray.token.name} · {shortAddress(xray.mint, 4)}
+            {xray.token.name} · {shortAddress(xray.mint, 4)} · {xray.token.verified ? 'CoinGecko listed' : 'Unlisted'}
           </Txt>
         </View>
         <Txt variant="number">{fmtPrice(xray.market.priceUsd)}</Txt>
@@ -549,7 +601,7 @@ export function ShareSheet({ onClose, visible, xray }: { onClose: () => void; vi
 
   const base = apiBase()
   const summary = [
-    `${xray.token.symbol} — ${verdictLabel(xray.risk.verdict)} ${xray.risk.score}/100 on MintLens X-Ray.`,
+    `${xray.token.symbol} (${shortAddress(xray.mint, 4)}, ${xray.token.verified ? 'CoinGecko listed' : 'Unlisted'}) — ${verdictLabel(xray.risk.verdict)} ${xray.risk.score}/100 on MintLens X-Ray.`,
     `${xray.risk.headline}: ${xray.risk.summary}`,
     base ? `${base}/token/${xray.mint}` : xray.mint,
     `${ATTRIBUTION.coingecko.label}: ${ATTRIBUTION.coingecko.url}`,
@@ -645,47 +697,106 @@ function BarButton({
 
 export function ActionBar({
   bottomInset,
+  extraChecking = false,
+  extraUnverified = false,
+  lookalikeLeader = null,
+  onOpenListed,
   onShare,
   onStamp,
   onSwap,
   onWatch,
+  unsellable = false,
   watching,
   xray,
 }: {
   bottomInset: number
+  extraChecking?: boolean
+  extraUnverified?: boolean
+  lookalikeLeader?: LookalikeToken | null
+  onOpenListed?: (mint: string) => void
   onShare: () => void
   onStamp: () => void
   onSwap: () => void
   onWatch: () => void
+  unsellable?: boolean
   /** Armed watchdogs the signed-in wallet already has on this token. */
   watching: number
   xray: XRayResponse
 }) {
   const risky = xray.risk.verdict === 'DANGER'
-  return (
-    <View style={[styles.bar, { paddingBottom: Math.max(bottomInset, 10) }]}>
-      {/* Armed: a filled bell in mint, with the count once there is more than one. Tapping still adds a rule. */}
-      <BarButton
-        accessibilityLabel={
-          watching > 0
-            ? `Watching with ${watching} watchdog${watching === 1 ? '' : 's'}. Add another.`
-            : 'Watch this token'
+  const shortMint = shortAddress(xray.mint, 4)
+  const strip = lookalikeLeader
+    ? {
+        tone: colors.danger,
+        text: `Unlisted · Listed: ${shortAddress(lookalikeLeader.mint, 4)}`,
+        actionLabel: onOpenListed ? 'View listed' : undefined,
+        onAction: onOpenListed ? () => onOpenListed(lookalikeLeader.mint) : undefined,
+      }
+    : unsellable
+      ? {
+          tone: colors.danger,
+          text: `No Jupiter exit route for ${shortMint} — buys paused`,
         }
-        active={watching > 0}
-        badge={watching > 1 ? watching : undefined}
-        icon={watching > 0 ? 'notifications' : 'notifications-outline'}
-        label={watching > 0 ? 'Watching' : 'Watch'}
-        onPress={onWatch}
-      />
-      <BarButton icon="ribbon-outline" label="Stamp" onPress={onStamp} />
-      <BarButton icon="share-social-outline" label="Share" onPress={onShare} />
-      <Button
-        icon="swap-horizontal"
-        label={risky ? 'Swap anyway' : 'Guarded swap'}
-        onPress={onSwap}
-        style={{ flex: 1 }}
-        variant={risky ? 'danger' : xray.risk.verdict === 'SAFE' ? 'primary' : 'secondary'}
-      />
+      : extraChecking && !xray.token.verified
+        ? {
+            tone: colors.caution,
+            text: `Checking same-ticker tokens & exit route for ${shortMint}…`,
+          }
+        : extraUnverified && !xray.token.verified
+          ? {
+              tone: colors.caution,
+              text: `Lookalike check unverified · verify ${shortMint} before swapping`,
+            }
+          : null
+
+  return (
+    <View style={[styles.barWrap, { paddingBottom: Math.max(bottomInset, 10) }]}>
+      {strip ? (
+        <View style={[styles.barStrip, { borderBottomColor: alpha(strip.tone, 0.25) }]}>
+          <Ionicons color={strip.tone} name="alert-circle" size={14} />
+          <Txt color={strip.tone} numberOfLines={1} style={{ flex: 1 }} variant="caption">
+            {strip.text}
+          </Txt>
+          {strip.actionLabel && strip.onAction ? (
+            <Pressable
+              accessibilityRole="button"
+              hitSlop={8}
+              onPress={() => {
+                haptic.tap()
+                strip.onAction?.()
+              }}
+            >
+              <Txt color={colors.mint} variant="smallStrong">
+                {strip.actionLabel}
+              </Txt>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+      <View style={styles.bar}>
+        {/* Armed: a filled bell in mint, with the count once there is more than one. Tapping still adds a rule. */}
+        <BarButton
+          accessibilityLabel={
+            watching > 0
+              ? `Watching with ${watching} watchdog${watching === 1 ? '' : 's'}. Add another.`
+              : 'Watch this token'
+          }
+          active={watching > 0}
+          badge={watching > 1 ? watching : undefined}
+          icon={watching > 0 ? 'notifications' : 'notifications-outline'}
+          label={watching > 0 ? 'Watching' : 'Watch'}
+          onPress={onWatch}
+        />
+        <BarButton icon="ribbon-outline" label="Stamp" onPress={onStamp} />
+        <BarButton icon="share-social-outline" label="Share" onPress={onShare} />
+        <Button
+          icon="swap-horizontal"
+          label={lookalikeLeader ? `Swap ${shortMint}` : risky ? `Swap ${shortMint}` : 'Guarded swap'}
+          onPress={onSwap}
+          style={{ flex: 1 }}
+          variant={risky || lookalikeLeader ? 'danger' : xray.risk.verdict === 'SAFE' ? 'primary' : 'secondary'}
+        />
+      </View>
     </View>
   )
 }
@@ -704,6 +815,7 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
   },
   ruleActive: { borderColor: alpha(colors.mint, 0.55), backgroundColor: alpha(colors.mint, 0.06) },
+  ruleDisabled: { opacity: 0.48 },
   ruleIcon: {
     width: 36,
     height: 36,
@@ -734,15 +846,25 @@ const styles = StyleSheet.create({
   shareStats: { flexDirection: 'row', gap: 8, marginTop: space.md },
   shareStat: { flex: 1, gap: 3, padding: 10, borderRadius: radius.sm, backgroundColor: alpha(colors.white, 0.04) },
   shareCredit: { textAlign: 'center', marginTop: space.md, fontSize: 12.5, lineHeight: 17 },
+  barWrap: {
+    backgroundColor: colors.bgElevated,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+  },
+  barStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: space.md,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
   bar: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
     paddingTop: 10,
     paddingHorizontal: space.md,
-    backgroundColor: colors.bgElevated,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
   },
   barButton: { width: 54, height: 46, alignItems: 'center', justifyContent: 'center', gap: 3 },
   badge: {

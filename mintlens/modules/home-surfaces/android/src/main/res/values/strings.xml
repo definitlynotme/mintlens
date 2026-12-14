@@ -1,14 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
   <string name="home_widget_label">MintLens Watchdogs</string>
-  <string name="home_widget_description">Your watched tokens: verdict, score, liquidity and 24 h change from CoinGecko, plus the last alert.</string>
+  <string name="home_widget_description">Your watched tokens: verdict, score, liquidity and 24 h change from CoinGecko and GeckoTerminal, plus the last alert.</string>
   <string name="home_widget_title">Watchdogs</string>
   <string name="home_widget_scan">Scan</string>
   <string name="home_widget_paste">Paste</string>
   <string name="home_widget_empty">Arm a watchdog on any X-Ray to see it here.</string>
   <string name="home_widget_signed_out">Sign in on the Alerts tab to see your watchdogs.</string>
   <string name="home_widget_never">Not updated yet: open MintLens once.</string>
-  <string name="home_widget_source">Data: CoinGecko</string>
+  <string name="home_widget_source">CoinGecko · GeckoTerminal</string>
   <string name="home_tile_label">X-Ray copied</string>
   <string name="home_tile_subtitle">MintLens</string>
   <string name="home_shortcut_scan">Scan</string>

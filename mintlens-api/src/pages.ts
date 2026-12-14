@@ -1,8 +1,9 @@
+import { BENCHMARK_CASE_STUDIES, BENCHMARK_PROTOCOL, type BenchmarkHorizonComparison, type BenchmarkPeriodReport, type BenchmarkReport } from './benchmark.ts'
 import { ATTRIBUTION, type RiskVerdict, type XRayResponse } from './contract.ts'
 import type { BaselineGroup, BucketStats, CalibrationStats, CommitStatus, HorizonStats, OutcomeClass, Proportion, RuleHorizon, ScoreFit, TrackReport, VerdictBucket } from './trackrecord.ts'
 import { fmtPrice, fmtUsd, shortAddress } from './util.ts'
 
-const UPDATED = 'December 13, 2026'
+const UPDATED = 'December 14, 2026'
 const TERMS_UPDATED = 'December 8, 2026'
 
 function shell(title: string, body: string, headExtra = ''): string {
@@ -65,7 +66,7 @@ export function landingPage(): string {
 <tr><td><code>/v1/alerts/*</code></td><td>Rug-watch alerts</td></tr>
 <tr><td><code>/v1/swap/*</code></td><td>Risk-guarded swap quotes and transactions</td></tr>
 <tr><td><code>/v1/stamp/*</code></td><td>On-chain verdict stamps</td></tr>
-<tr><td><code>GET /v1/track-record</code></td><td>Track record: how MintLens verdicts held up 24 and 72 hours later (<a href="/track-record">page</a>, raw data per UTC day listed at <code>/v1/track-record/samples</code>, as JSON and CSV; hourly commitments on Solana devnet at <code>/v1/track-record/commitments</code>; the frozen method as hashed at <code>/v1/track-record/method</code>; a compact summary at <code>/v1/track-record/card</code>)</td></tr>
+<tr><td><code>GET /v1/track-record</code></td><td>Track record: how MintLens verdicts held up 24 and 72 hours later (<a href="/track-record">page</a>, raw data per UTC day listed at <code>/v1/track-record/samples</code>, as JSON and CSV; hourly commitments on Solana devnet at <code>/v1/track-record/commitments</code>; the frozen method as hashed at <code>/v1/track-record/method</code>; pre-registered equal-budget pool-age benchmark at <code>/v1/track-record/benchmark</code> and frozen protocol at <code>/v1/track-record/benchmark/protocol</code>; a compact summary at <code>/v1/track-record/card</code>)</td></tr>
 <tr><td><code>GET /v1/health</code></td><td>Service status and data tier</td></tr>
 </table>
 <p class="muted">MintLens output is information, not financial advice.</p>`,
@@ -277,8 +278,48 @@ function methodSection(report: TrackReport): string {
 const VERDICT_TEXT: Record<VerdictBucket, string> = { SAFE: 'Low risk', CAUTION: 'Caution', DANGER: 'High risk', UNKNOWN: 'Unknown', NONE: 'No verdict' }
 const OUTCOME_TEXT: Record<OutcomeClass, string> = { pending: 'pending', collapsed: 'collapsed', survived: 'survived', unknown: 'unknown' }
 
+function benchmarkRow(label: string, h: BenchmarkHorizonComparison): string {
+  if (h.measured === 0) {
+    return `<tr><td>${escapeHtml(label)}</td><td>${h.horizonHours} h</td><td colspan="6"><span class="muted">awaiting outcomes</span></td></tr>`
+  }
+  const xrayCell = `<strong>${h.xray.eventsCaught}/${h.xray.flagged}</strong><br><span class="muted">AUC ${h.xray.auc ?? '—'} · missed Caution ${h.xray.missedInCaution.collapsed}/${h.xray.missedInCaution.measured}</span>`
+  const ageCell = `<strong>${h.poolAgeEqualBudget.eventsCaught}/${h.poolAgeEqualBudget.flagged}</strong><br><span class="muted">AUC ${h.poolAgeEqualBudget.auc ?? '—'} · ΔAUC ${h.poolAgeEqualBudget.aucDelta !== null ? `${h.poolAgeEqualBudget.aucDelta >= 0 ? '+' : ''}${h.poolAgeEqualBudget.aucDelta}` : '—'}</span>`
+  const uniqueCell = `X-Ray only: ${h.poolAgeEqualBudget.xrayOnlyEvents}<br><span class="muted">Age only: ${h.poolAgeEqualBudget.ageOnlyEvents}</span>`
+  const quickCell = `${h.quickCheckTradeoff.quickEventsCaught}/${h.quickCheckTradeoff.quickFlagged}<br><span class="muted">+${h.quickCheckTradeoff.xrayAddedTotal} flags (${h.quickCheckTradeoff.xrayAddedEvents} events, ${h.quickCheckTradeoff.xrayAddedNonEvents} non-events)</span>`
+  return `<tr><td>${escapeHtml(label)}</td><td>${h.horizonHours} h</td><td>${h.events}/${h.measured}</td><td>${xrayCell}</td><td>${ageCell}</td><td>${uniqueCell}</td><td>${quickCell}</td></tr>`
+}
+
+function benchmarkPeriodTable(period: BenchmarkPeriodReport): string {
+  const rows = period.cohorts.flatMap((c) => [benchmarkRow(c.label, c.h24), benchmarkRow(c.label, c.h72)])
+  return `<h3>${escapeHtml(period.label)}</h3>
+<div class="scroll"><table class="wide">
+<tr><th>Cohort</th><th>Horizon</th><th>Events/N</th><th>X-Ray High risk (K)</th><th>Pool age (same K)</th><th>Unique hits</th><th>vs Radar quick-check</th></tr>
+${rows.join('\n')}
+</table></div>`
+}
+
+function benchmarkSection(benchmark: BenchmarkReport | null): string {
+  const proto = BENCHMARK_PROTOCOL
+  const hashNote = benchmark
+    ? `SHA-256 <code class="hash">${escapeHtml(benchmark.protocol.sha256.slice(0, 16))}…</code> · `
+    : ''
+  const tables =
+    benchmark && benchmark.coverage.complete && benchmark.combined.totalSamples > 0
+      ? `${benchmarkPeriodTable(benchmark.prospective)}\n${benchmarkPeriodTable(benchmark.exploratory)}`
+      : `<p class="muted">Live equal-budget pool-age comparison (Exploratory vs Prospective Holdout) is served at <a href="/v1/track-record/benchmark"><code>/v1/track-record/benchmark</code></a> and independently reproducible via <code>mintlens-api/scripts/verify-benchmark.mjs</code>.</p>`
+  const cases = BENCHMARK_CASE_STUDIES.map(
+    (c) =>
+      `<li><strong>${escapeHtml(c.label)} — ${escapeHtml(c.symbol)} (<code>${escapeHtml(shortAddress(c.mint))}</code>, batch <code>${escapeHtml(c.hour)}</code>):</strong> ${escapeHtml(c.summary)} <em>Limitation:</em> ${escapeHtml(c.limitation)} (<a href="/v1/track-record/samples?day=${escapeHtml(c.day)}">raw JSON</a>)</li>`,
+  ).join('\n')
+  return `<h2>Pre-registered pool-age benchmark &amp; concrete limitations (${escapeHtml(proto.version)})</h2>
+<p>On mixed old and new $5K+ pools, simple pool age already separates many collapses. To test whether X-Ray adds ranking power inside newly launched pools without post-hoc cherry-picking, <code>${escapeHtml(proto.version)}</code> freezes two fixed cohorts (<code>$5K+ all ages</code> and <code>$5K+ &amp; age &lt; 24 h</code>), equal-budget pool-age comparison, and both 24 h and 72 h horizons at <strong>${escapeHtml(utc(proto.frozenAt))}</strong> (${hashNote}<a href="/v1/track-record/benchmark/protocol">frozen protocol JSON</a> · <a href="/v1/track-record/benchmark">live benchmark JSON</a>). Samples before that cutoff are Exploratory; samples at or after it are strictly Prospective Holdout. Method v1 commitments on devnet are untouched.</p>
+${tables}
+<h3>Concrete error examples from the committed archive</h3>
+<ul>${cases}</ul>`
+}
+
 /** The public track record: every sampled token counted, with the method, the commitments and the raw data one click away. */
-export function trackRecordPage(report: TrackReport): string {
+export function trackRecordPage(report: TrackReport, benchmark: BenchmarkReport | null = null): string {
   const since = report.collectionStartedAt ? `${report.collectionStartedAt.slice(0, 16).replace('T', ' ')} UTC` : 'the first cron run'
   const s = report.sampling
   const integrity = report.integrity.unreadableDays.length
@@ -309,12 +350,13 @@ ${report.headline ? `<p class="lead"><strong>${escapeHtml(report.headline)}</str
 ${integrity}
 <h2>High risk against the rest</h2>
 ${headlineTable(report)}
-<p class="muted">${escapeHtml(report.method.headline.text)} Pools already under $5K at first sight are often inactive bonding curves that cannot fall another 90% and therefore count as survived, which pulls the All tokens row down; the $5K+ row is the primary tradable comparison.</p>
+<p class="muted">${escapeHtml(report.method.headline.text)} Two separate risks are at play: (1) <strong>Can you exit now?</strong> Pools already under $5K or missing liquidity at first sight are hard to exit immediately and are flagged High risk, even though inactive micro-pools rarely fall another 90% and therefore count as survived (pulling the All-tokens High-risk rate down). (2) <strong>Will a tradable $5K+ pool drop ≥90% next?</strong> Measured by the $5K+ row above. Even when Low risk shows 0 collapses so far, its 95% Wilson upper bound remains non-zero and is never a safety guarantee.</p>
 ${frozenMethodSection(report)}
 <h2>By MintLens verdict</h2>
 ${statsTable(report.byVerdict, 'Verdict', report.overall, 'vs all sampled')}
 <p class="muted">Collapse rates are out of the tokens measured so far; the last row is the base rate. A scan with gaps is never rated Low risk.</p>
 ${baselinesSection(report)}
+${benchmarkSection(benchmark)}
 <h2>Which verdicts the collapsed tokens had</h2>
 <p>Of the tokens counted as collapsed, the share each verdict had been given at first sight.</p>
 ${recallTable(report)}

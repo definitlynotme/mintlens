@@ -592,7 +592,7 @@ test('majors-only pairs skip the X-Ray entirely', async () => {
 
 test('swap build enforces the guard server-side', async () => {
   let impact = '0'
-  const fetchFn = mockFetch({ jupiter: (c) => (c.path.endsWith('/quote') ? jsonResponse({ ...fixture('jup_quote.json'), priceImpactPct: impact }) : undefined) })
+  const fetchFn = mockFetch({ jupiter: (c) => (c.path.endsWith('/quote') && c.query.inputMint === WSOL ? jsonResponse({ ...fixture('jup_quote.json'), priceImpactPct: impact }) : undefined) })
   const wallet = await makeWallet()
   const quoteFor = async () => (await (await call(DEMO, fetchFn, 'GET', `/v1/swap/quote?inputMint=${WSOL}&outputMint=${SKR}&amount=100000000`)).json()).quote
   const quote = await quoteFor()

@@ -1,6 +1,8 @@
 import Ionicons from '@expo/vector-icons/Ionicons'
 import { useQuery, type UseQueryResult } from '@tanstack/react-query'
+import * as Clipboard from 'expo-clipboard'
 import { useRouter } from 'expo-router'
+import { useRef } from 'react'
 import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native'
 
 import { Button, Card, Divider, SectionHeader, Tag, Txt, type IconName } from '@/components/ui'
@@ -28,6 +30,7 @@ import {
   toBaseUnits,
 } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
+import { useNotify } from '@/lib/notify'
 import { alpha, colors, radius, space } from '@/lib/theme'
 
 /**
@@ -105,9 +108,220 @@ function Status({ color, icon, label }: { color: string; icon: IconName; label: 
 }
 
 /**
- * High-priority banners shown right under the verdict ring (above the fold):
- *  1) Impostor / lookalike alert when this mint is unlisted and CoinGecko lists another token under the same ticker.
- *  2) Unsellable alert when Jupiter's live test sell finds no exit route.
+ * Contract identity card rendered FIRST under the X-Ray header (above the score gauge), so even on a
+ * 360x720 dp screen at 130% font scale or while `/extra` is still loading, the user can immediately tell
+ * which mint address this is, whether it is listed on CoinGecko, and whether a listed token shares the ticker.
+ * Uses neutral, factual wording — never labels an unlisted token as a scam.
+ */
+export function ContractIdentityBanner({
+  extra,
+  onCompare,
+  xray,
+}: {
+  extra: UseQueryResult<XRayExtraResponse, Error>
+  onCompare?: () => void
+  xray: XRayResponse
+}) {
+  const router = useRouter()
+  const notify = useNotify()
+  const data = extra.data
+  const lookalikeLeader = data?.lookalikes.status === 'lookalikes' ? data.lookalikes.leader : null
+  const sharedLeader = data?.lookalikes.status === 'shared' ? data.lookalikes.leader : null
+  const unsellable = data?.sellProbe?.status === 'unsellable' ? data.sellProbe : null
+  const checking = extra.isPending || (extra.isFetching && !data)
+  const unverified = extra.isError || data?.lookalikes.status === 'not_checked'
+  const listed = xray.token.verified
+
+  const tone =
+    lookalikeLeader || unsellable
+      ? colors.danger
+      : !listed
+        ? colors.caution
+        : data?.lookalikes.status === 'original'
+          ? colors.cyan
+          : undefined
+
+  function copyMint() {
+    haptic.tap()
+    void Clipboard.setStringAsync(xray.mint)
+    notify.info('Contract address copied', shortAddress(xray.mint, 6))
+  }
+
+  return (
+    <Card
+      style={[styles.identityCard, (lookalikeLeader || unsellable) && { backgroundColor: alpha(colors.danger, 0.09) }]}
+      tone={tone}
+    >
+      <View style={styles.identityHead}>
+        <Pressable
+          accessibilityLabel={`Copy contract address ${xray.mint}`}
+          accessibilityRole="button"
+          hitSlop={6}
+          onPress={copyMint}
+          style={({ pressed }) => [styles.mintChip, pressed && { opacity: 0.7 }]}
+        >
+          <Txt color={colors.text} variant="mono">
+            {shortAddress(xray.mint, 6)}
+          </Txt>
+          <Ionicons color={colors.textMuted} name="copy-outline" size={13} />
+        </Pressable>
+        <Tag
+          color={listed ? colors.cyan : colors.caution}
+          icon={listed ? 'ribbon' : 'alert-circle'}
+          label={listed ? 'CoinGecko listed' : 'Unlisted'}
+        />
+      </View>
+
+      {lookalikeLeader ? (
+        <View style={{ gap: 6 }}>
+          <View style={styles.bannerHead}>
+            <Ionicons color={colors.danger} name="warning" size={18} />
+            <Txt color={colors.danger} style={{ flex: 1 }} variant="bodyStrong">
+              Same ticker (${xray.token.symbol}), different address
+            </Txt>
+          </View>
+          <View style={styles.compareBox}>
+            <View style={styles.compareRow}>
+              <Txt color={colors.textMuted} variant="caption">
+                This mint
+              </Txt>
+              <Txt color={colors.text} variant="mono">
+                {shortAddress(xray.mint, 4)} · Unlisted
+              </Txt>
+            </View>
+            <View style={styles.compareRow}>
+              <Txt color={colors.textMuted} variant="caption">
+                Listed ${lookalikeLeader.symbol}
+              </Txt>
+              <Txt color={colors.mint} variant="mono">
+                {shortAddress(lookalikeLeader.mint, 4)}
+                {lookalikeLeader.liquidityUsd !== null ? ` · ${fmtUsd(lookalikeLeader.liquidityUsd)}` : ''}
+              </Txt>
+            </View>
+          </View>
+          <View style={styles.identityActions}>
+            <Pressable
+              accessibilityLabel={`Open CoinGecko-listed ${lookalikeLeader.symbol} ending in ${lookalikeLeader.mint.slice(-4)}`}
+              accessibilityRole="button"
+              onPress={() => {
+                haptic.tap()
+                router.push({ pathname: '/token/[mint]', params: { mint: lookalikeLeader.mint } })
+              }}
+              style={({ pressed }) => [styles.bannerAction, { flex: 1 }, pressed && { opacity: 0.75 }]}
+            >
+              <Txt
+                color={colors.mint}
+                maxFontSizeMultiplier={1.15}
+                numberOfLines={1}
+                style={{ flexShrink: 1 }}
+                variant="smallStrong"
+              >
+                Listed ${lookalikeLeader.symbol}
+              </Txt>
+              <Txt
+                color={colors.mint}
+                maxFontSizeMultiplier={1.15}
+                numberOfLines={1}
+                style={{ flexShrink: 0 }}
+                variant="mono"
+              >
+                …{lookalikeLeader.mint.slice(-4)}
+              </Txt>
+              <View style={{ flex: 1 }} />
+              <Ionicons color={colors.mint} name="arrow-forward" size={14} />
+            </Pressable>
+            {onCompare ? (
+              <Pressable
+                accessibilityLabel="Compare same-ticker addresses"
+                accessibilityRole="button"
+                onPress={() => {
+                  haptic.tap()
+                  onCompare()
+                }}
+                style={({ pressed }) => [styles.compareBtn, pressed && { opacity: 0.75 }]}
+              >
+                <Txt color={colors.text} variant="smallStrong">
+                  Compare
+                </Txt>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      ) : checking ? (
+        <View style={styles.statusStrip}>
+          <ActivityIndicator color={colors.mint} size="small" />
+          <Txt color={colors.textSecondary} style={{ flex: 1 }} variant="caption">
+            {listed
+              ? 'Checking same-ticker tokens & Jupiter exit route…'
+              : `Unlisted mint (${shortAddress(xray.mint, 4)}). Checking same-ticker tokens & exit route…`}
+          </Txt>
+        </View>
+      ) : unverified ? (
+        <View style={styles.statusStrip}>
+          <Ionicons color={colors.caution} name="cloud-offline" size={15} />
+          <Txt color={colors.textSecondary} style={{ flex: 1 }} variant="caption">
+            Same-ticker & exit checks unverified. Confirm the contract address before swapping.
+          </Txt>
+          <Pressable
+            accessibilityLabel="Retry same-ticker and exit checks"
+            accessibilityRole="button"
+            hitSlop={8}
+            onPress={() => {
+              haptic.tap()
+              void extra.refetch()
+            }}
+          >
+            <Txt color={colors.caution} variant="smallStrong">
+              Retry
+            </Txt>
+          </Pressable>
+        </View>
+      ) : data?.lookalikes.status === 'original' ? (
+        <View style={styles.statusStrip}>
+          <Ionicons color={colors.safe} name="checkmark-circle" size={15} />
+          <Txt color={colors.textSecondary} style={{ flex: 1 }} variant="caption">
+            Listed on CoinGecko · Ranked #1 among Solana tokens named {xray.token.symbol}.
+          </Txt>
+        </View>
+      ) : sharedLeader ? (
+        <View style={styles.statusStrip}>
+          <Ionicons color={colors.info} name="information-circle" size={15} />
+          <Txt color={colors.textSecondary} style={{ flex: 1 }} variant="caption">
+            Shares ticker ${xray.token.symbol} with {shortAddress(sharedLeader.mint, 4)}.
+          </Txt>
+          {onCompare ? (
+            <Pressable
+              accessibilityLabel="Compare same-ticker addresses"
+              accessibilityRole="button"
+              hitSlop={8}
+              onPress={() => {
+                haptic.tap()
+                onCompare()
+              }}
+            >
+              <Txt color={colors.mint} variant="smallStrong">
+                Compare
+              </Txt>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      {unsellable ? (
+        <View style={styles.unsellableStrip}>
+          <Ionicons color={colors.danger} name="hand-left" size={15} style={{ marginTop: 1 }} />
+          <Txt color={colors.danger} style={{ flex: 1 }} variant="caption">
+            No Jupiter exit route: {unsellable.summary}
+          </Txt>
+        </View>
+      ) : null}
+    </Card>
+  )
+}
+
+/**
+ * Legacy banner export kept for compatibility; lookalike and unsellable alerts now render at the top of the screen
+ * in `ContractIdentityBanner`.
  */
 export function TopExtraBanners({ extra, symbol }: { extra: XRayExtraResponse | undefined; symbol: string }) {
   const router = useRouter()
@@ -123,7 +337,7 @@ export function TopExtraBanners({ extra, symbol }: { extra: XRayExtraResponse | 
           <View style={styles.bannerHead}>
             <Ionicons color={colors.danger} name="warning" size={20} />
             <Txt color={colors.danger} style={{ flex: 1 }} variant="bodyStrong">
-              Not the CoinGecko-listed ${symbol}
+              Same ticker (${symbol}), different address
             </Txt>
           </View>
           <Txt variant="small">
@@ -222,7 +436,9 @@ export function BagExitCard({ holding, xray }: { holding: WalletHolding | null |
             </Txt>
           ) : null}
           {quote.data.route.length > 0 ? (
-            <Txt variant="caption">Route: {quote.data.route.join(' → ')} · Source: Jupiter + CoinGecko</Txt>
+            <Txt variant="caption">
+              Route: {quote.data.route.join(' → ')} · Source: Jupiter + CoinGecko / GeckoTerminal
+            </Txt>
           ) : null}
         </>
       ) : noRoute ? (
@@ -322,21 +538,6 @@ function LookalikeRow({ check, mint }: { check: LookalikeCheck; mint: string }) 
     <View style={{ gap: 6 }}>
       <Txt variant="bodyStrong">Same ticker on Solana</Txt>
       <Status {...look} />
-      <Txt variant="small">{check.summary}</Txt>
-      {showLeader && check.leader ? (
-        <Pressable
-          accessibilityLabel={`X-Ray ${shortAddress(check.leader.mint)}`}
-          accessibilityRole="button"
-          onPress={() => open((check.leader as NonNullable<typeof check.leader>).mint)}
-          style={({ pressed }) => [styles.leader, pressed && { opacity: 0.7 }]}
-        >
-          <Ionicons color={colors.mint} name="scan" size={16} />
-          <Txt color={colors.mint} style={{ flex: 1 }} variant="smallStrong">
-            X-Ray {shortAddress(check.leader.mint)}
-          </Txt>
-          <Ionicons color={colors.mint} name="arrow-forward" size={16} />
-        </Pressable>
-      ) : null}
       {check.ranked.length > 1 ? (
         <View style={styles.table}>
           {check.ranked.map((token, index) => {
@@ -353,7 +554,7 @@ function LookalikeRow({ check, mint }: { check: LookalikeCheck; mint: string }) 
                 </Txt>
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Txt numberOfLines={1} variant="smallStrong">
-                    {self ? 'This token' : shortAddress(token.mint)}
+                    {self ? `This token · ${shortAddress(token.mint, 4)}` : shortAddress(token.mint, 4)}
                   </Txt>
                   <Txt numberOfLines={1} variant="caption">
                     {[
@@ -371,26 +572,53 @@ function LookalikeRow({ check, mint }: { check: LookalikeCheck; mint: string }) 
           })}
         </View>
       ) : null}
-      {check.status !== 'not_checked' ? <Txt variant="caption">{check.method} Source: CoinGecko.</Txt> : null}
+      <Txt variant="small">{check.summary}</Txt>
+      {showLeader && check.leader ? (
+        <Pressable
+          accessibilityLabel={`X-Ray ${shortAddress(check.leader.mint)}`}
+          accessibilityRole="button"
+          onPress={() => open((check.leader as NonNullable<typeof check.leader>).mint)}
+          style={({ pressed }) => [styles.leader, pressed && { opacity: 0.7 }]}
+        >
+          <Ionicons color={colors.mint} name="scan" size={16} />
+          <Txt color={colors.mint} style={{ flex: 1 }} variant="smallStrong">
+            X-Ray {shortAddress(check.leader.mint)}
+          </Txt>
+          <Ionicons color={colors.mint} name="arrow-forward" size={16} />
+        </Pressable>
+      ) : null}
+      {check.status !== 'not_checked' ? (
+        <Txt variant="caption">{check.method} Source: CoinGecko / GeckoTerminal.</Txt>
+      ) : null}
     </View>
   )
 }
 
 export function ExtraChecksSection({
   mint,
+  onLookalikeLayout,
   query: provided,
 }: {
   mint: string
+  /** Reports the Y offset of the Same-ticker table inside this section so Compare scrolls directly to it. */
+  onLookalikeLayout?: (offsetY: number) => void
   query?: UseQueryResult<XRayExtraResponse, Error>
 }) {
   const fallback = useXRayExtra(provided ? null : mint)
   const query = provided ?? fallback
   const data = query.data
+  const offsets = useRef({ body: 0, lookalike: 0 })
   return (
     <Card>
       <SectionHeader hint="Shown beside the verdict. Not part of the score." title="Exit, sell test and lookalikes" />
       {data ? (
-        <View style={{ gap: space.md }}>
+        <View
+          onLayout={(event) => {
+            offsets.current.body = event.nativeEvent.layout.y
+            onLookalikeLayout?.(offsets.current.body + offsets.current.lookalike)
+          }}
+          style={{ gap: space.md }}
+        >
           {data.sellProbe ? (
             <>
               <SellProbeRow probe={data.sellProbe} />
@@ -399,7 +627,14 @@ export function ExtraChecksSection({
           ) : null}
           <ExitRow exit={data.exit} />
           <Divider />
-          <LookalikeRow check={data.lookalikes} mint={mint} />
+          <View
+            onLayout={(event) => {
+              offsets.current.lookalike = event.nativeEvent.layout.y
+              onLookalikeLayout?.(offsets.current.body + offsets.current.lookalike)
+            }}
+          >
+            <LookalikeRow check={data.lookalikes} mint={mint} />
+          </View>
         </View>
       ) : query.isError ? (
         <Txt variant="small">
@@ -424,13 +659,54 @@ const styles = StyleSheet.create({
   evidence: { flexDirection: 'row', alignItems: 'flex-start', gap: 6, paddingLeft: 2 },
   bannerCard: { gap: space.sm, backgroundColor: alpha(colors.danger, 0.08) },
   bannerHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  identityCard: { padding: space.md, gap: space.sm },
+  identityHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  mintChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: radius.xs,
+    backgroundColor: colors.cardAlt,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
+  compareBox: {
+    gap: 4,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: radius.sm,
+    backgroundColor: alpha(colors.bg, 0.55),
+    borderWidth: 1,
+    borderColor: alpha(colors.danger, 0.3),
+  },
+  compareRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  identityActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  compareBtn: {
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.cardAlt,
+  },
+  statusStrip: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  unsellableStrip: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 6,
+    paddingTop: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: alpha(colors.danger, 0.3),
+  },
   bannerAction: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 5,
     marginTop: 2,
     paddingVertical: 10,
-    paddingHorizontal: space.md,
+    paddingHorizontal: 10,
     borderRadius: radius.sm,
     borderWidth: 1,
     borderColor: alpha(colors.mint, 0.45),

@@ -6,7 +6,7 @@ import { TokenAvatar } from '@/components/token-avatar'
 import { Tag, Txt } from '@/components/ui'
 import { VerdictBadge } from '@/components/verdict'
 import type { PoolCard, RwaCard, SearchHit } from '@/lib/api/contract'
-import { fmtAge, fmtPct, fmtPrice, fmtUsd, timeAgo } from '@/lib/format'
+import { fmtAge, fmtPct, fmtPrice, fmtUsd, shortAddress, timeAgo } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
 import type { ScanRecord } from '@/lib/storage'
 import { alpha, changeColor, colors, quickRiskColor, radius, space } from '@/lib/theme'
@@ -55,7 +55,14 @@ export function ScanRow({
           {scan.symbol}
         </Txt>
         <Txt numberOfLines={1} variant="caption">
-          {scan.name} · {timeAgo(scan.at, now)}
+          {[
+            shortAddress(scan.mint, 4),
+            scan.verified === true ? 'Listed' : scan.verified === false ? 'Unlisted' : null,
+            scan.name,
+            timeAgo(scan.at, now),
+          ]
+            .filter(Boolean)
+            .join(' · ')}
         </Txt>
       </View>
       <VerdictBadge score={scan.score} size="sm" verdict={scan.verdict} />
@@ -82,7 +89,7 @@ export function SearchRow({ hit, onPress }: { hit: SearchHit; onPress: () => voi
           {verified === false ? <Tag color={colors.caution} icon="alert-circle" label="Unlisted" /> : null}
         </View>
         <Txt numberOfLines={1} variant="caption">
-          {hit.name}
+          {shortAddress(hit.mint, 4)} · {hit.name}
           {hit.dex ? ` · ${hit.dex}` : ''}
           {hit.liquidityUsd !== null && verified !== false ? ` · pool ${fmtUsd(hit.liquidityUsd)}` : ''}
         </Txt>

@@ -19,7 +19,7 @@ import { address as toAddress } from '@solana/kit'
 import { AttributionLine } from '@/components/attribution'
 import { Screen, ScreenHeader } from '@/components/screen'
 import { TokenAvatar } from '@/components/token-avatar'
-import { Button, Card, Chip, Notice, Segmented, Txt, type IconName } from '@/components/ui'
+import { Button, Card, Chip, Notice, Segmented, Tag, Txt, type IconName } from '@/components/ui'
 import { VerdictBadge } from '@/components/verdict'
 import { useAppCluster } from '@/features/cluster/data-access/cluster-provider'
 import type { SolanaClient } from '@/features/cluster/data-access/create-solana-client'
@@ -34,7 +34,24 @@ import {
   type SentSwap,
   type SwapOutcome,
 } from '@/features/wallet/util/execute-swap'
+import {
+  createConfirmation,
+  describeSwapAsset,
+  isConfirmationValid,
+  isNoRouteQuoteError,
+  isSameTickerSwap,
+  planListedSwitch,
+  reconcileConfirmation,
+  resolveActiveQuote,
+  resolveSwapCta,
+  validateSwapBeforeBuild,
+  type ActiveQuoteResult,
+  type ConfirmedSwapTerms,
+  type LiveSwapIntent,
+} from '@/features/swap/quote-state'
+import { useXRayExtra } from '@/features/xray/extra-checks'
 import { api, ApiError } from '@/lib/api/client'
+import type { SwapQuoteResponse } from '@/lib/api/contract'
 import { useWalletAudit, useXRay } from '@/lib/api/hooks'
 import { SKR_MINT, USDC_MINT, WSOL_MINT } from '@/lib/config'
 import { describeError, isUserCancel, isWalletSessionClosed, isWalletTimeout, type Problem } from '@/lib/errors'
@@ -49,7 +66,7 @@ import {
   toBaseUnits,
 } from '@/lib/format'
 import { haptic } from '@/lib/haptics'
-import { useDebounced } from '@/lib/hooks'
+import { useDebounced, useTicker } from '@/lib/hooks'
 import { APP_SETTINGS_LABEL, openAppSettings } from '@/lib/notify'
 import { alpha, colors, font, radius, space, verdictColor } from '@/lib/theme'
 
@@ -190,26 +207,57 @@ export default function SwapScreen() {
   const router = useRouter()
   const insets = useSafeAreaInsets()
   const queryClient = useQueryClient()
-  // From a Watchdog alert's "Exit to USDC": side=sell&amount=max&out=<USDC mint>&from=alert. Nothing is signed until
-  // the user reviews the guarded quote and approves it in the wallet.
-  const params = useLocalSearchParams<{ amount?: string; from?: string; mint: string; out?: string; side?: string }>()
+  // From a Watchdog alert's "Exit to USDC": side=sell&amount=max&out=<USDC mint>&from=alert.
+  // From "Switch to listed": side=<side>&out=<majorMint>&amount=<amount>&preserveAmount=1.
+  // Nothing is signed until the user reviews the guarded quote and approves it in the wallet.
+  const params = useLocalSearchParams<{
+    amount?: string
+    from?: string
+    mint: string
+    out?: string
+    preserveAmount?: string
+    side?: string
+  }>()
   const mint = first(params.mint)
   const fromAlert = first(params.from) === 'alert'
-  const wantsMax = first(params.amount) === 'max'
+  const rawParamAmount = first(params.amount)
+  const wantsMax = rawParamAmount === 'max'
+  const preserveAmount = first(params.preserveAmount) === '1'
   const linkedMajor = majorFromMint(first(params.out))
+  const initialSide: Side = first(params.side) === 'sell' ? 'sell' : 'buy'
+  const initialTypedAmount: string | null = wantsMax
+    ? null
+    : preserveAmount
+      ? rawParamAmount === 'max'
+        ? ''
+        : rawParamAmount
+      : rawParamAmount && rawParamAmount !== 'max'
+        ? rawParamAmount
+        : null
+  const routeKey = `${mint}|${initialSide}|${first(params.out)}|${rawParamAmount}|${preserveAmount ? '1' : '0'}`
+
   const xray = useXRay(mint)
+  const extra = useXRayExtra(mint || null)
   const session = useWalletSession()
   const { client, cluster, setCluster } = useAppCluster()
   const audit = useWalletAudit(session.address)
 
-  const [side, setSide] = useState<Side>(first(params.side) === 'sell' ? 'sell' : 'buy')
-  // Null until the user (or a deep link) picks: then Seeker Genesis holders default to SKR, everyone else to SOL.
+  const [appliedRoute, setAppliedRoute] = useState(routeKey)
+  const [side, setSide] = useState<Side>(initialSide)
+  // Null until the user (or a deep link / listed switch) picks: then Seeker Genesis holders default to SKR, else SOL.
   const [chosenMajor, setChosenMajor] = useState<Major | null>(linkedMajor)
   const [sgtHolder, setSgtHolder] = useState(false)
-  // Null until the user types or taps a preset: the amount then follows the defaults (a preset, or Max from an alert).
-  const [typedAmount, setTypedAmount] = useState<string | null>(null)
-  const [override, setOverride] = useState(false)
+  // Null until the user types, taps a preset, or switches token: otherwise follows defaults (preset, or Max from alert).
+  const [typedAmount, setTypedAmount] = useState<string | null>(initialTypedAmount)
+  // Matches `amount` when set by a preset/action so chip taps skip debounce lag while typing still debounces.
+  const [immediateAmount, setImmediateAmount] = useState<string | null>(initialTypedAmount)
+  const [switchClearedNotice, setSwitchClearedNotice] = useState(preserveAmount && initialTypedAmount === '')
+  // Risk confirmation bound to pair, side, base-unit amount, risk terms, and minimum output.
+  const [confirmed, setConfirmed] = useState<ConfirmedSwapTerms | null>(null)
+  const [revokedByRefresh, setRevokedByRefresh] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [checkingFunds, setCheckingFunds] = useState(false)
+  const [balanceNotice, setBalanceNotice] = useState<string | null>(null)
   const [error, setError] = useState<Problem | null>(null)
   // The swap (by its funds key) whose quote was refused as stale and fetched again.
   const [requoted, setRequoted] = useState<string | null>(null)
@@ -219,8 +267,25 @@ export default function SwapScreen() {
   const [keyboardUp, setKeyboardUp] = useState(false)
   // Where the "I read the warnings" row sits in the scrolling content, and the content's and window's heights.
   const scroller = useRef<ComponentRef<typeof ScrollView>>(null)
+  const amountInput = useRef<ComponentRef<typeof TextInput>>(null)
   const overrideSpot = useRef({ card: 0, height: 0, row: 0 })
   const scrollBox = useRef({ content: 0, view: 0 })
+  const now = useTicker(5_000, !sent)
+
+  // Synchronize route parameters when Expo Router updates `/swap` in place (e.g. "Switch to listed").
+  if (routeKey !== appliedRoute) {
+    setAppliedRoute(routeKey)
+    setSide(initialSide)
+    setChosenMajor(linkedMajor)
+    setTypedAmount(initialTypedAmount)
+    setImmediateAmount(initialTypedAmount)
+    setConfirmed(null)
+    setRevokedByRefresh(false)
+    setBalanceNotice(null)
+    setError(null)
+    setRequoted(null)
+    setSwitchClearedNotice(preserveAmount && initialTypedAmount === '')
+  }
 
   const token = xray.data?.token
   const tokenDecimals = token?.decimals ?? null
@@ -238,15 +303,39 @@ export default function SwapScreen() {
     side === 'buy'
       ? { mint, decimals: tokenDecimals, symbol }
       : { mint: other.mint, decimals: other.decimals as number | null, symbol: other.symbol as string }
+  const tokenListed = token ? token.verified : null
+  const inputIdentity = describeSwapAsset({
+    mint: input.mint,
+    symbol: input.symbol,
+    shortMint: shortAddress(input.mint, 4),
+    listed: side === 'buy' ? true : tokenListed,
+  })
+  const outputIdentity = describeSwapAsset({
+    mint: output.mint,
+    symbol: output.symbol,
+    shortMint: shortAddress(output.mint, 4),
+    listed: side === 'buy' ? tokenListed : true,
+  })
+  const sameTickerPair = isSameTickerSwap(inputIdentity, outputIdentity)
+  const identityTone = (listed: boolean | null) =>
+    listed === true ? colors.cyan : listed === false ? colors.caution : colors.textMuted
   const held = audit.data?.holdings.find((holding) => holding.mint === mint)?.balance ?? null
   const maxSell = maxAmount(held, tokenDecimals)
   const amount = typedAmount ?? (side === 'buy' ? other.presets[1] : wantsMax && maxSell !== null ? maxSell : '')
-  const setAmount = setTypedAmount
   // An alert's Exit, with the balance read and nothing to sell in this wallet.
   const nothingToSell = fromAlert && side === 'sell' && audit.data !== undefined && !(held !== null && held > 0)
 
-  const settled = useDebounced(amount, 450)
+  const debouncedAmount = useDebounced(amount, 350)
+  const settled = immediateAmount === amount ? amount : debouncedAmount
+  const liveBaseAmount = input.decimals !== null ? toBaseUnits(amount, input.decimals) : null
   const baseAmount = input.decimals !== null ? toBaseUnits(settled, input.decimals) : null
+  const liveIntent: LiveSwapIntent = {
+    mint,
+    side,
+    inputMint: input.mint,
+    outputMint: output.mint,
+    baseAmount: liveBaseAmount,
+  }
 
   const quote = useQuery({
     // Once the wallet sent the swap, the receipt is all that is on screen: stop quoting.
@@ -259,27 +348,86 @@ export default function SwapScreen() {
     staleTime: 8_000,
   })
 
-  const data = quote.data
+  const quoteHasError = quote.isError && baseAmount === liveBaseAmount
+  const isNoRouteError = quoteHasError && isNoRouteQuoteError(quote.error)
+  // Spinner runs strictly while debouncing or actively fetching — never when settled in an error state.
+  const isQuoting = liveBaseAmount !== null && (baseAmount !== liveBaseAmount || quote.isFetching)
+  // Immediately clear stale quotes on the exact render frame input, pair, or side changes, or if errored/expired.
+  const resolved = resolveActiveQuote({
+    quote: quote.data,
+    intent: liveIntent,
+    settledBaseAmount: baseAmount,
+    isFetching: quote.isFetching,
+    hasError: quoteHasError,
+    now,
+  })
+  const data = resolved.active
+  const staleReason = resolved.staleReason
   const guard = data?.guard
+  const valuation = data?.valuation
+  const exitQuote = data?.exitQuote ?? null
+  const exitUnverified = Boolean(
+    side === 'buy' && data && (guard?.exitUnverified || exitQuote?.status === 'unavailable'),
+  )
+  const lookalikeLeader = extra.data?.lookalikes.status === 'lookalikes' ? extra.data.lookalikes.leader : null
   // The CoinGecko fair-price check; reads as not available from an API older than the field.
   const premium = guard?.premiumVsCoinGeckoPct ?? null
   const onMainnet = cluster.id === 'solana:mainnet'
   const received = data && output.decimals !== null ? fromBaseUnits(data.outAmount, output.decimals) : null
   const minimum = data && output.decimals !== null ? fromBaseUnits(data.minOutAmount, output.decimals) : null
-  const tone = guard ? verdictColor(guard.verdict) : colors.textSecondary
-  const canSwap = Boolean(data && guard && !guard.blocked && (!guard.requiresOverride || override) && onMainnet)
-  // "Passed" only for a LOW RISK verdict with nothing to warn about; anything else is a caution, however mild.
-  const cautious = guard ? guard.verdict !== 'SAFE' || guard.warnings.length > 0 : false
+  const exitBack =
+    exitQuote?.status === 'ok' && exitQuote.outAmount && input.decimals !== null
+      ? fromBaseUnits(exitQuote.outAmount, input.decimals)
+      : null
+  const retryableBlock =
+    side === 'buy' &&
+    Boolean(
+      guard?.blocked &&
+      (guard.blockReason === 'extreme_impact' ||
+        guard.blockReason === 'no_exit_route' ||
+        guard.blockReason === 'extreme_roundtrip_loss'),
+    )
+  // "Passed" only for a LOW RISK verdict with no warnings and verified exit; anything else is caution or danger.
+  const cautious = guard ? guard.verdict !== 'SAFE' || guard.warnings.length > 0 || exitUnverified : false
+  const tone = !guard
+    ? colors.textSecondary
+    : guard.blocked || guard.verdict === 'DANGER'
+      ? colors.danger
+      : guard.requiresOverride || exitUnverified || cautious
+        ? colors.caution
+        : verdictColor(guard.verdict)
+  // Permanently drop stored confirmation the instant any refresh, expiry, or risk change invalidates it,
+  // so a subsequent refresh returning to prior output (e.g. 100 -> 97 -> 100) never auto-restores confirmation.
+  const activeConfirmed = reconcileConfirmation(confirmed, liveIntent, data)
+  if (confirmed !== null && activeConfirmed === null) {
+    setConfirmed(null)
+    setRevokedByRefresh(true)
+  }
+  const override = activeConfirmed !== null
   // Major for major (SOL, USDC, USDT): no rug check ran, so there is no score, pool share or depth to show.
   const majorPair = UNCHECKED_MINTS.has(input.mint) && UNCHECKED_MINTS.has(output.mint)
-  const quoteKey = `${input.mint}>${output.mint}:${baseAmount}`
+  const quoteKey = `${input.mint}>${output.mint}:${liveBaseAmount}`
   const fundsKey = (walletAddress: string | null) => ['swap-funds', `${walletAddress}:${quoteKey}`]
+  const liveStateRef = useRef<{
+    confirmed: ConfirmedSwapTerms | null
+    intent: LiveSwapIntent
+    quote: SwapQuoteResponse | null
+    staleReason: ActiveQuoteResult['staleReason']
+  }>({
+    intent: liveIntent,
+    confirmed: activeConfirmed,
+    quote: data,
+    staleReason,
+  })
+  useEffect(() => {
+    liveStateRef.current = { intent: liveIntent, confirmed: activeConfirmed, quote: data, staleReason }
+  })
 
   // What the wallet is missing for the swap on screen. Checked in the background once a connected wallet has a
   // mainnet quote, so an empty wallet hears it before tapping; the tap checks again. It reads Solana only, never
   // the wallet, and a failed read says nothing.
   const funds = useQuery({
-    enabled: onMainnet && session.address !== null && data !== undefined && !sent,
+    enabled: onMainnet && session.address !== null && data !== null && !sent,
     queryFn: () =>
       data && session.address
         ? findSwapShortfall({ client, input, quote: data, walletAddress: session.address })
@@ -288,8 +436,8 @@ export default function SwapScreen() {
     retry: false,
     staleTime: 15_000,
   })
-  const shortfall = onMainnet ? (funds.data ?? null) : null
-  const needsOverride = Boolean(guard?.requiresOverride && !guard.blocked && !override)
+  const shortfall = onMainnet && data !== null ? (funds.data ?? null) : null
+  const needsOverride = Boolean(data && guard?.requiresOverride && !guard.blocked && !override)
 
   // A signature only means the wallet sent the swap: follow it until Solana confirms or rejects it.
   useEffect(() => {
@@ -315,34 +463,119 @@ export default function SwapScreen() {
     }
   }, [])
 
-  /** Why the swap button is off, in one line above it. A block comes first: nothing else would help then. */
+  const cta = resolveSwapCta({
+    blocked: Boolean(guard?.blocked),
+    isConnected: session.isConnected,
+    isNoRoute: isNoRouteError,
+    needsOverride,
+    onMainnet,
+    shortfall,
+    side,
+    staleReason,
+  })
+
+  /** Why the swap button is off (or what the recovery button does), in one line above it. */
   function blockedBecause(): {
-    action?: { accessibilityLabel: string; label: string; onPress: () => void }
+    action?: { accessibilityLabel: string; kind: 'switch_mainnet' | 'refresh' | 'edit_amount'; label: string }
     /** The whole line is tappable: it scrolls to the row that turns the button on. */
     reveal?: boolean
     text: string
   } | null {
-    if (busy || canSwap) return null
-    if (guard?.blocked) return { text: 'The risk guard blocks this swap. Its warnings are above.' }
+    if (busy || checkingFunds) return null
+    if (guard?.blocked)
+      return {
+        text: retryableBlock
+          ? 'Buy paused for this amount. Try a smaller amount above, or switch to Sell if you hold this token.'
+          : 'The risk guard blocks this buy. Existing holders can still switch to Sell.',
+      }
     if (!onMainnet)
       return {
         // The network is app-wide: say so before the tap, since stamps follow it (Settings switches back).
         action: {
           accessibilityLabel: 'Switch the whole app to Solana mainnet',
+          kind: 'switch_mainnet',
           label: 'Switch app',
-          onPress: () => setCluster('solana:mainnet'),
         },
         text: 'Swaps settle on mainnet; the app is on devnet. Switching moves stamps to mainnet too.',
       }
-    if (!data && baseAmount === null)
+    if (!data && liveBaseAmount === null)
       return {
         text: tokenDecimals === null && side === 'sell' ? 'Loading token details…' : 'Enter an amount to get a quote.',
       }
-    if (!data) return { text: quote.isError ? 'No quote for this amount right now.' : 'Getting the best route…' }
-    if (needsOverride) return { reveal: true, text: 'Turn on “I read the warnings” in the risk check to continue.' }
+    if (!data && staleReason === 'expired')
+      return {
+        action: {
+          accessibilityLabel: 'Fetch a fresh swap quote',
+          kind: 'refresh',
+          label: 'Refresh',
+        },
+        text: 'This quote expired. Refresh to verify current route and risk.',
+      }
+    if (!data && staleReason === 'error')
+      return {
+        action: isNoRouteError
+          ? {
+              accessibilityLabel: 'Retry swap quote',
+              kind: 'refresh',
+              label: 'Retry',
+            }
+          : {
+              accessibilityLabel: 'Focus amount field to edit amount',
+              kind: 'edit_amount',
+              label: 'Change amount',
+            },
+        text: isNoRouteError
+          ? 'No swap route for this amount right now.'
+          : 'Could not load a quote right now. Retry or change the amount.',
+      }
+    if (!data)
+      return {
+        text: `Updating quote for ${amount} ${input.symbol}…`,
+      }
+    if (needsOverride)
+      return {
+        reveal: true,
+        text: exitUnverified
+          ? 'Retry the exit check or turn on “I read the warnings” to continue.'
+          : 'Turn on “I read the warnings” in the risk check to continue.',
+      }
     return null
   }
   const hint = blockedBecause()
+
+  function handleHintAction(kind: 'switch_mainnet' | 'refresh' | 'edit_amount') {
+    if (kind === 'switch_mainnet') setCluster('solana:mainnet')
+    else if (kind === 'refresh') void quote.refetch()
+    else focusAmountInput()
+  }
+
+  function focusAmountInput() {
+    haptic.tap()
+    scroller.current?.scrollTo({ animated: true, y: 0 })
+    amountInput.current?.focus()
+  }
+
+  async function recheckFunds() {
+    if (!data || !session.address || checkingFunds) return
+    haptic.tap()
+    setCheckingFunds(true)
+    setError(null)
+    setBalanceNotice(null)
+    try {
+      const found = await findSwapShortfall({ client, input, quote: data, walletAddress: session.address })
+      queryClient.setQueryData(fundsKey(session.address), found)
+      if (!found) {
+        haptic.success()
+        setBalanceNotice('Mainnet balance verified — ready to review in wallet.')
+      } else {
+        haptic.warning()
+      }
+    } catch {
+      setBalanceNotice('Could not reach Solana RPC to recheck balance. Quote and risk check remain live.')
+    } finally {
+      setCheckingFunds(false)
+    }
+  }
 
   /** Scrolls the "I read the warnings" row to the middle of the window: it usually sits below the fold. */
   function revealOverride() {
@@ -354,24 +587,95 @@ export default function SwapScreen() {
     scroller.current?.scrollTo({ animated: true, y })
   }
 
-  function changeSide(next: Side) {
-    setSide(next)
-    setOverride(false)
+  function updateAmount(next: string, immediate = false) {
+    setTypedAmount(next)
+    setImmediateAmount(immediate ? next : null)
+    setConfirmed(null)
+    setRevokedByRefresh(false)
+    setBalanceNotice(null)
     setError(null)
-    setAmount(
-      next === 'buy' ? MAJORS[major].presets[1] : (floorDecimal(held !== null ? held / 2 : null, tokenDecimals) ?? ''),
-    )
+    setRequoted(null)
+    if (next.length > 0) setSwitchClearedNotice(false)
+  }
+
+  function changeSide(next: Side) {
+    const nextAmount =
+      next === 'buy' ? MAJORS[major].presets[1] : (floorDecimal(held !== null ? held / 2 : null, tokenDecimals) ?? '')
+    setSide(next)
+    setTypedAmount(nextAmount)
+    setImmediateAmount(nextAmount)
+    setConfirmed(null)
+    setRevokedByRefresh(false)
+    setBalanceNotice(null)
+    setError(null)
+    setRequoted(null)
+    setSwitchClearedNotice(false)
   }
 
   function changeMajor(next: Major) {
     setChosenMajor(next)
-    if (side === 'buy') setAmount(MAJORS[next].presets[1])
+    setConfirmed(null)
+    setRevokedByRefresh(false)
+    setBalanceNotice(null)
+    setError(null)
+    setRequoted(null)
+    setSwitchClearedNotice(false)
+    if (side === 'buy') {
+      const nextAmount = MAJORS[next].presets[1]
+      setTypedAmount(nextAmount)
+      setImmediateAmount(nextAmount)
+    }
+  }
+
+  function switchToListed(targetMint: string) {
+    haptic.tap()
+    const switched = planListedSwitch({
+      currentSide: side,
+      currentMajorMint: other.mint,
+      currentAmount: amount,
+      targetMint,
+      fallbackMajorMint: WSOL_MINT,
+    })
+    setConfirmed(null)
+    setRevokedByRefresh(false)
+    setBalanceNotice(null)
+    setError(null)
+    setRequoted(null)
+    setSwitchClearedNotice(switched.clearedBecauseIncompatible)
+    router.replace({ pathname: '/swap', params: switched.params })
+  }
+
+  function trySmallerAmount() {
+    haptic.tap()
+    const parsed = Number(amount)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const halved = floorDecimal(parsed / 2, input.decimals ?? 6)
+      if (halved) {
+        updateAmount(halved, true)
+        return
+      }
+    }
+    updateAmount(other.presets[0], true)
   }
 
   async function swap() {
-    if (!data) return
+    const preCheck = validateSwapBeforeBuild({ quote: data, intent: liveIntent, confirmed: activeConfirmed })
+    if (!preCheck.ok || !data) {
+      haptic.warning()
+      if (preCheck.ok === false && preCheck.reason === 'expired') {
+        setRequoted(quoteKey)
+        void quote.refetch()
+      } else if (preCheck.ok === false) {
+        if (preCheck.reason === 'override_required' || preCheck.reason === 'blocked') setConfirmed(null)
+        setError({ title: 'Quote updated', message: preCheck.message, retryable: true })
+      }
+      return
+    }
+    const snapshotQuote = data
+    const snapshotOverride = override
     setBusy(true)
     setError(null)
+    setBalanceNotice(null)
     setRequoted(null)
     // Only a wallet that went quiet while holding the transaction can have sent it.
     let signing = false
@@ -380,7 +684,7 @@ export default function SwapScreen() {
       // An unfunded swap can only fail on the network after the user signed it, so check first and
       // keep the wallet closed. If the balance read itself fails, the wallet still gets the final say.
       // What the tap finds replaces the background answer, so the two never disagree.
-      const missing = await findSwapShortfall({ client, input, quote: data, walletAddress }).then(
+      const missing = await findSwapShortfall({ client, input, quote: snapshotQuote, walletAddress }).then(
         (found) => {
           queryClient.setQueryData(fundsKey(walletAddress), found)
           return found
@@ -391,15 +695,41 @@ export default function SwapScreen() {
         haptic.warning()
         return
       }
+      // Re-verify clicked snapshot AND any live quote/risk changes that arrived while waiting for the wallet.
+      const finalCheck = validateSwapBeforeBuild({
+        quote: snapshotQuote,
+        latestQuote: liveStateRef.current.quote,
+        latestStaleReason: liveStateRef.current.staleReason,
+        intent: liveStateRef.current.intent,
+        confirmed: liveStateRef.current.confirmed,
+      })
+      if (!finalCheck.ok) {
+        haptic.warning()
+        if (finalCheck.reason === 'override_required' || finalCheck.reason === 'blocked') {
+          setConfirmed(null)
+        }
+        if (finalCheck.reason === 'expired') {
+          setRequoted(quoteKey)
+          void quote.refetch()
+        } else {
+          setError({ title: 'Quote updated', message: finalCheck.message, retryable: true })
+        }
+        return
+      }
       const result = await executeSwap({
         client,
+        expectedIntent: {
+          inputMint: liveStateRef.current.intent.inputMint,
+          outputMint: liveStateRef.current.intent.outputMint,
+          inAmount: liveStateRef.current.intent.baseAmount as string,
+        },
         getWallet: async () => {
           const wallet = await session.freshWallet()
           signing = true
           return wallet
         },
-        override,
-        quote: data,
+        override: snapshotOverride,
+        quote: snapshotQuote,
         walletAddress,
       })
       setOutcome(null)
@@ -439,7 +769,10 @@ export default function SwapScreen() {
   return (
     <Screen glow={tone}>
       {session.address ? <SeekerGenesisProbe address={session.address} onHolder={setSgtHolder} /> : null}
-      <ScreenHeader subtitle="Routed by Jupiter · signed in your wallet" title={`Guarded swap · ${symbol}`} />
+      <ScreenHeader
+        subtitle={`${shortAddress(mint, 6)} · Routed by Jupiter · signed in your wallet`}
+        title={`Guarded swap · ${symbol}`}
+      />
       <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
         <ScrollView
           // The bottom bar keeps the system navigation bar clear while it shows; the receipt has none.
@@ -467,6 +800,62 @@ export default function SwapScreen() {
             />
           ) : (
             <>
+              <Card
+                style={styles.identityCard}
+                tone={
+                  lookalikeLeader
+                    ? colors.danger
+                    : xray.data?.risk.verdict === 'DANGER'
+                      ? colors.danger
+                      : token?.verified === false
+                        ? colors.caution
+                        : undefined
+                }
+              >
+                <View style={styles.inline}>
+                  <TokenAvatar size={30} symbol={symbol} uri={token?.imageUrl ?? null} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Txt numberOfLines={1} variant="smallStrong">
+                      {symbol} · {shortAddress(mint, 6)}
+                    </Txt>
+                    <View style={styles.identityTags}>
+                      {token ? (
+                        <Tag
+                          color={token.verified ? colors.cyan : colors.caution}
+                          icon={token.verified ? 'ribbon' : 'alert-circle'}
+                          label={token.verified ? 'CoinGecko listed' : 'Unlisted'}
+                        />
+                      ) : null}
+                      {xray.data ? (
+                        <VerdictBadge score={xray.data.risk.score} size="sm" verdict={xray.data.risk.verdict} />
+                      ) : null}
+                    </View>
+                  </View>
+                </View>
+                {lookalikeLeader ? (
+                  <View style={{ gap: 6 }}>
+                    <Txt color={colors.danger} variant="caption">
+                      Same ticker (${symbol}), different address: this mint is {shortAddress(mint, 4)} (unlisted), while
+                      CoinGecko lists {shortAddress(lookalikeLeader.mint, 4)}.
+                    </Txt>
+                    <Button
+                      full
+                      icon="scan"
+                      label={`Switch to listed $${lookalikeLeader.symbol} (${shortAddress(lookalikeLeader.mint, 4)})`}
+                      onPress={() => switchToListed(lookalikeLeader.mint)}
+                      size="sm"
+                      variant="secondary"
+                    />
+                  </View>
+                ) : null}
+              </Card>
+              {switchClearedNotice ? (
+                <Notice
+                  icon="information-circle"
+                  message={`Switched to ${symbol} (${shortAddress(mint, 4)}). Previous amount could not carry over — enter an amount to continue.`}
+                  tone={colors.info}
+                />
+              ) : null}
               {fromAlert ? (
                 <Notice
                   icon="notifications"
@@ -500,14 +889,23 @@ export default function SwapScreen() {
                   <TextInput
                     inputMode="decimal"
                     keyboardType="decimal-pad"
-                    onChangeText={(value) => setAmount(value.replace(',', '.').replace(/[^0-9.]/g, ''))}
+                    onChangeText={(value) => updateAmount(value.replace(',', '.').replace(/[^0-9.]/g, ''))}
                     placeholder="0"
                     placeholderTextColor={colors.textFaint}
+                    ref={amountInput}
                     selectionColor={colors.mint}
                     style={styles.amount}
                     value={amount}
                   />
                   <Txt variant="h2">{input.symbol}</Txt>
+                </View>
+                <View style={styles.assetIdentityRow}>
+                  <Txt color={colors.textMuted} variant="mono">
+                    {inputIdentity.shortMint}
+                  </Txt>
+                  <Txt color={identityTone(inputIdentity.listed)} variant="caption">
+                    · {inputIdentity.statusLabel}
+                  </Txt>
                 </View>
                 {side === 'buy' ? (
                   <View style={styles.wrap}>
@@ -517,7 +915,7 @@ export default function SwapScreen() {
                         accessibilityLabel={`${preset} ${other.symbol}`}
                         key={preset}
                         label={preset}
-                        onPress={() => setAmount(preset)}
+                        onPress={() => updateAmount(preset, true)}
                         selected={amount === preset}
                       />
                     ))}
@@ -530,7 +928,7 @@ export default function SwapScreen() {
                         label={share === 1 ? 'Max' : `${share * 100}%`}
                         onPress={() => {
                           const next = floorDecimal(held * share, tokenDecimals)
-                          if (next) setAmount(next)
+                          if (next) updateAmount(next, true)
                         }}
                       />
                     ))}
@@ -546,7 +944,10 @@ export default function SwapScreen() {
                 </View>
                 <Segmented
                   onChange={changeMajor}
-                  options={majorChoices.map((key) => ({ label: key, value: key }))}
+                  options={majorChoices.map((key) => ({
+                    label: key.toUpperCase() === symbol.trim().toUpperCase() ? `${key} (listed)` : key,
+                    value: key,
+                  }))}
                   value={major}
                 />
               </Card>
@@ -559,28 +960,126 @@ export default function SwapScreen() {
                     <Txt numberOfLines={1} style={styles.receive}>
                       {received !== null ? `${fmtAmount(received)} ${output.symbol}` : '—'}
                     </Txt>
+                    <View style={styles.assetIdentityInline}>
+                      <Txt color={colors.textMuted} variant="mono">
+                        {outputIdentity.shortMint}
+                      </Txt>
+                      <Txt color={identityTone(outputIdentity.listed)} numberOfLines={1} variant="caption">
+                        · {outputIdentity.statusLabel}
+                      </Txt>
+                    </View>
                   </View>
-                  {quote.isFetching ? <ActivityIndicator color={colors.mint} size="small" /> : null}
+                  {isQuoting ? <ActivityIndicator color={colors.mint} size="small" /> : null}
                 </View>
                 {data ? (
-                  <View>
-                    <Line label="Value" value={`${fmtUsd(data.inUsd)} → ${fmtUsd(data.outUsd)}`} />
-                    <Line
-                      label="Minimum after slippage"
-                      value={minimum !== null ? `${fmtAmount(minimum)} ${output.symbol}` : '—'}
-                    />
-                    <Line label="Route" value={data.route.length > 0 ? data.route.join(' → ') : 'Jupiter'} />
+                  <View style={{ gap: 6 }}>
+                    <View>
+                      <Line
+                        label="Minimum after slippage"
+                        value={
+                          minimum !== null
+                            ? sameTickerPair
+                              ? `${fmtAmount(minimum)} ${output.symbol} (${outputIdentity.shortMint})`
+                              : `${fmtAmount(minimum)} ${output.symbol}`
+                            : '—'
+                        }
+                      />
+                      <Line
+                        label={valuation?.source === 'coingecko' ? 'Pay ref (CoinGecko)' : 'Pay value (ref)'}
+                        value={fmtUsd(valuation?.inUsd ?? data.inUsd)}
+                      />
+                      <Line
+                        label={
+                          valuation?.source === 'coingecko'
+                            ? 'Received ref (CoinGecko)'
+                            : valuation?.source === 'jupiter'
+                              ? 'Received ref (Jupiter)'
+                              : 'Received ref value'
+                        }
+                        tone={
+                          valuation?.status === 'conflict'
+                            ? colors.danger
+                            : valuation?.status === 'unavailable'
+                              ? colors.caution
+                              : undefined
+                        }
+                        value={
+                          valuation?.status === 'conflict'
+                            ? 'Cannot value reliably'
+                            : valuation?.status === 'unavailable'
+                              ? 'Unavailable'
+                              : fmtUsd(valuation?.refOutUsd ?? data.outUsd)
+                        }
+                      />
+                      {side === 'buy' && exitQuote ? (
+                        <Line
+                          label="Immediate exit (this amount)"
+                          tone={
+                            exitQuote.status === 'no_route' ||
+                            (exitQuote.roundTripLossPct !== null && exitQuote.roundTripLossPct >= 15)
+                              ? colors.danger
+                              : exitQuote.status === 'unavailable' ||
+                                  (exitQuote.roundTripLossPct !== null && exitQuote.roundTripLossPct >= 5)
+                                ? colors.caution
+                                : colors.safe
+                          }
+                          value={
+                            exitQuote.status === 'no_route'
+                              ? 'No exit route'
+                              : exitQuote.status === 'unavailable'
+                                ? 'Unverified right now'
+                                : [
+                                    exitBack !== null ? `~${fmtAmount(exitBack)} ${input.symbol}` : null,
+                                    exitQuote.outUsd !== null ? `(~${fmtUsd(exitQuote.outUsd)})` : null,
+                                    exitQuote.roundTripLossPct !== null && exitQuote.roundTripLossPct > 0
+                                      ? `−${exitQuote.roundTripLossPct}%`
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' ') || 'Route found'
+                          }
+                        />
+                      ) : null}
+                      <Line label="Route" value={data.route.length > 0 ? data.route.join(' → ') : 'Jupiter'} />
+                    </View>
+                    {side === 'buy' && exitQuote ? (
+                      <Txt variant="caption">
+                        Immediate exit is a live point-in-time Jupiter estimate for this amount, not a guarantee of
+                        future liquidity.
+                      </Txt>
+                    ) : null}
+                    {valuation?.status === 'conflict' && valuation.note ? (
+                      <Notice icon="warning" message={valuation.note} tone={colors.danger} />
+                    ) : valuation?.status === 'unavailable' && valuation.note ? (
+                      <Notice icon="information-circle" message={valuation.note} tone={colors.caution} />
+                    ) : null}
                   </View>
-                ) : quote.isError ? (
-                  <Notice icon="alert-circle" message={describeError(quote.error).message} tone={colors.caution} />
-                ) : baseAmount === null ? (
+                ) : staleReason === 'expired' ? (
+                  <Notice
+                    actionLabel="Refresh"
+                    icon="time"
+                    message="This quote expired. Fetch a fresh quote before reviewing or signing."
+                    onAction={() => void quote.refetch()}
+                    tone={colors.caution}
+                  />
+                ) : staleReason === 'error' ? (
+                  <Notice
+                    actionLabel="Retry"
+                    icon="alert-circle"
+                    message={describeError(quote.error).message}
+                    onAction={() => void quote.refetch()}
+                    tone={colors.caution}
+                  />
+                ) : liveBaseAmount === null ? (
                   <Txt variant="small">
                     {tokenDecimals === null && side === 'sell'
                       ? 'Loading token details…'
                       : 'Enter an amount to get a quote.'}
                   </Txt>
                 ) : (
-                  <Txt variant="small">Fetching the best route…</Txt>
+                  <Txt variant="small">
+                    Updating quote for {amount} {input.symbol}…
+                  </Txt>
                 )}
               </Card>
 
@@ -597,7 +1096,7 @@ export default function SwapScreen() {
                         name={
                           guard.blocked
                             ? 'hand-left'
-                            : guard.requiresOverride
+                            : guard.requiresOverride || exitUnverified
                               ? 'warning'
                               : cautious
                                 ? 'alert-circle'
@@ -607,12 +1106,16 @@ export default function SwapScreen() {
                       />
                       <Txt style={{ flex: 1 }} variant="h3">
                         {guard.blocked
-                          ? 'Swap blocked'
-                          : guard.requiresOverride
-                            ? 'Risk check: stop and read'
-                            : cautious
-                              ? 'Risk check: caution'
-                              : 'Risk check passed'}
+                          ? side === 'buy'
+                            ? 'Buy paused by risk guard'
+                            : 'Swap blocked'
+                          : exitUnverified && guard.verdict === 'SAFE'
+                            ? 'Exit unverified — confirm or retry'
+                            : guard.requiresOverride
+                              ? 'Risk check: stop and read'
+                              : cautious
+                                ? 'Risk check: caution'
+                                : 'Risk check passed'}
                       </Txt>
                       <VerdictBadge score={majorPair ? undefined : guard.score} size="sm" verdict={guard.verdict} />
                     </View>
@@ -631,9 +1134,19 @@ export default function SwapScreen() {
                         <Line
                           label="Fair price (CoinGecko)"
                           tone={
-                            premium === null || premium < 2 ? undefined : premium >= 5 ? colors.danger : colors.caution
+                            data?.valuation?.status === 'conflict'
+                              ? colors.danger
+                              : premium === null || premium < 2
+                                ? undefined
+                                : premium >= 5
+                                  ? colors.danger
+                                  : colors.caution
                           }
-                          value={fairPriceText(premium, side)}
+                          value={
+                            data?.valuation?.status === 'conflict'
+                              ? 'Conflicts with impact'
+                              : fairPriceText(premium, side)
+                          }
                         />
                       )}
                       {/* Only a measured share is shown: never a dash, and never for a major pair (nothing measured). */}
@@ -671,6 +1184,39 @@ export default function SwapScreen() {
                         </Txt>
                       </View>
                     ))}
+                    {exitUnverified && !guard.blocked ? (
+                      <Button
+                        icon="refresh"
+                        label="Retry exit check"
+                        loading={quote.isFetching}
+                        onPress={() => {
+                          haptic.tap()
+                          setConfirmed(null)
+                          void quote.refetch()
+                        }}
+                        size="sm"
+                        variant="secondary"
+                      />
+                    ) : null}
+                    {sameTickerPair ? (
+                      <View style={styles.directionBox}>
+                        <Txt color={colors.text} variant="smallStrong">
+                          Same-ticker swap direction
+                        </Txt>
+                        <Txt color={colors.textSecondary} variant="caption">
+                          Pay {amount || '—'} {inputIdentity.symbol} ({inputIdentity.shortMint} ·{' '}
+                          {inputIdentity.statusLabel}) → Receive {received !== null ? fmtAmount(received) : '—'}{' '}
+                          {outputIdentity.symbol} ({outputIdentity.shortMint} · {outputIdentity.statusLabel})
+                        </Txt>
+                      </View>
+                    ) : null}
+                    {revokedByRefresh && guard.requiresOverride && !guard.blocked && !override ? (
+                      <Notice
+                        icon="refresh"
+                        message="Quote or risk terms changed on refresh. Review the updated details and confirm again."
+                        tone={colors.caution}
+                      />
+                    ) : null}
                     {guard.requiresOverride && !guard.blocked ? (
                       // The whole row is one control: text, box and toggle. The toggle is drawn, not a native
                       // switch, so nothing inside the row can take the tap for itself or toggle twice.
@@ -684,8 +1230,14 @@ export default function SwapScreen() {
                           overrideSpot.current.height = event.nativeEvent.layout.height
                         }}
                         onPress={() => {
+                          if (!data) return
                           haptic.warning()
-                          setOverride((value) => !value)
+                          setRevokedByRefresh(false)
+                          setConfirmed((current) =>
+                            isConfirmationValid(current, liveIntent, data)
+                              ? null
+                              : createConfirmation(liveIntent, data),
+                          )
                         }}
                         style={({ pressed }) => [
                           styles.override,
@@ -701,6 +1253,28 @@ export default function SwapScreen() {
                         </View>
                       </Pressable>
                     ) : null}
+                    {guard.blocked && side === 'buy' ? (
+                      <View style={styles.wrap}>
+                        {retryableBlock ? (
+                          <Button
+                            icon="refresh"
+                            label="Try smaller amount"
+                            onPress={trySmallerAmount}
+                            size="sm"
+                            variant="secondary"
+                          />
+                        ) : null}
+                        {held !== null && held > 0 ? (
+                          <Button
+                            icon="exit-outline"
+                            label={`Sell ${symbol} instead`}
+                            onPress={() => changeSide('sell')}
+                            size="sm"
+                            variant="secondary"
+                          />
+                        ) : null}
+                      </View>
+                    ) : null}
                     <Button
                       label="Open the full X-Ray"
                       onPress={() => router.push({ pathname: '/token/[mint]', params: { mint } })}
@@ -712,7 +1286,8 @@ export default function SwapScreen() {
               ) : null}
 
               <Txt style={{ textAlign: 'center' }} variant="caption">
-                MintLens takes no fee and never holds funds. You approve the exact transaction in your own wallet.
+                MintLens takes no fee and never holds funds. Before signing, MintLens checks the wallet signer, target
+                mints, input amount, slippage and allowed Solana programs.
               </Txt>
               <AttributionLine />
             </>
@@ -739,7 +1314,14 @@ export default function SwapScreen() {
                 tone={colors.danger}
               />
             ) : null}
+            {balanceNotice ? <Notice icon="checkmark-circle" message={balanceNotice} tone={colors.info} /> : null}
             {shortfall ? <Notice icon="wallet-outline" message={shortfall} tone={colors.caution} /> : null}
+            {sameTickerPair && data ? (
+              <Txt color={colors.textSecondary} numberOfLines={2} style={{ textAlign: 'center' }} variant="caption">
+                {inputIdentity.symbol} ({inputIdentity.shortMint} · {inputIdentity.shortStatus}) →{' '}
+                {outputIdentity.symbol} ({outputIdentity.shortMint} · {outputIdentity.shortStatus})
+              </Txt>
+            ) : null}
             {hint ? (
               <Pressable
                 // Only the reveal line is one control; otherwise its text and the Switch action are read apart.
@@ -763,7 +1345,7 @@ export default function SwapScreen() {
                     accessibilityLabel={hint.action.accessibilityLabel}
                     accessibilityRole="button"
                     hitSlop={10}
-                    onPress={hint.action.onPress}
+                    onPress={() => handleHintAction(hint.action!.kind)}
                   >
                     <Txt color={colors.mint} variant="smallStrong">
                       {hint.action.label}
@@ -776,20 +1358,43 @@ export default function SwapScreen() {
                 readers reach that through the line above, so the wrapper stays out of their way. */}
             <Pressable accessible={false} disabled={!hint?.reveal} onPress={revealOverride}>
               <Button
-                disabled={!canSwap}
+                disabled={cta.disabled}
                 full
-                icon={guard?.blocked ? 'hand-left' : 'swap-horizontal'}
-                label={
-                  guard?.blocked
-                    ? 'Blocked by the risk guard'
-                    : session.isConnected
-                      ? 'Review in wallet'
-                      : 'Connect wallet & review'
+                icon={
+                  cta.mode === 'blocked'
+                    ? 'hand-left'
+                    : cta.mode === 'edit_amount'
+                      ? 'create-outline'
+                      : cta.mode === 'retry_quote' || cta.mode === 'recheck_balance'
+                        ? 'refresh'
+                        : 'swap-horizontal'
                 }
-                loading={busy}
-                onPress={swap}
+                label={cta.label}
+                loading={busy || checkingFunds || (cta.mode === 'retry_quote' && quote.isFetching)}
+                onPress={() => {
+                  if (cta.mode === 'edit_amount') {
+                    focusAmountInput()
+                  } else if (cta.mode === 'retry_quote') {
+                    haptic.tap()
+                    void quote.refetch()
+                  } else if (cta.mode === 'recheck_balance') {
+                    void recheckFunds()
+                  } else {
+                    void swap()
+                  }
+                }}
                 size="lg"
-                variant={guard?.requiresOverride ? 'danger' : 'primary'}
+                variant={
+                  cta.mode === 'swap'
+                    ? guard?.requiresOverride
+                      ? 'danger'
+                      : 'primary'
+                    : cta.mode === 'edit_amount' || cta.mode === 'retry_quote' || cta.mode === 'recheck_balance'
+                      ? 'secondary'
+                      : guard?.requiresOverride
+                        ? 'danger'
+                        : 'primary'
+                }
               />
             </Pressable>
           </View>
@@ -801,10 +1406,29 @@ export default function SwapScreen() {
 
 const styles = StyleSheet.create({
   content: { paddingHorizontal: space.lg, paddingTop: space.xs, gap: space.lg },
+  identityCard: { padding: space.md, gap: space.sm },
+  identityTags: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 4 },
   inline: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   wrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   amountRow: { flexDirection: 'row', alignItems: 'center', gap: space.md },
   amount: { flex: 1, color: colors.text, fontFamily: font.bold, fontSize: 34, paddingVertical: 0 },
+  assetIdentityRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 6,
+    marginTop: -4,
+  },
+  assetIdentityInline: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 2 },
+  directionBox: {
+    gap: 4,
+    padding: 10,
+    borderRadius: radius.sm,
+    backgroundColor: colors.cardAlt,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+  },
   receive: { color: colors.text, fontFamily: font.bold, fontSize: 22, lineHeight: 28 },
   line: {
     flexDirection: 'row',

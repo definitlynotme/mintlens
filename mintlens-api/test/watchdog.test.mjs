@@ -2,7 +2,7 @@
 // plus the sponsored-stamp quota.
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, test } from 'node:test'
-import { evaluateReading, runScheduledChecks } from '../src/alerts.ts'
+import { evaluateReading, ineffectiveReasonFor, pendingBaselineReasonFor, runScheduledChecks } from '../src/alerts.ts'
 import { createCtx } from '../src/ctx.ts'
 import { base64ToBytes, decodeWireTransaction } from '../src/solana.ts'
 import { getStore, memoryStoreWritesForTests } from '../src/store.ts'
@@ -372,4 +372,227 @@ test('stamp: sponsorship is counted when a stamp is sent, not when it is prepare
   const next = await prepare()
   assert.equal(next.sponsored, false)
   assert.equal(next.feePayer, wallet.address)
+})
+
+test('watchdog: rejects VERDICT_WORSENS on an already High-risk token while allowing liquidity rules, and flags legacy High-risk verdict rules', async () => {
+  const highRiskMint = '2Q1vCw4hD1x5Q1y3z7N8b9C2d3E4f5G6h7J8k9Qpeyo2'
+  const fetchFn = mockFetch({
+    cg: (c) => {
+      if (c.path.endsWith(`/tokens/${highRiskMint}`)) {
+        const token = fixture('fx_skr_token.json')
+        token.data.attributes.address = highRiskMint
+        token.data.attributes.coingecko_coin_id = null
+        token.data.attributes.total_reserve_in_usd = '108.12'
+        token.data.attributes.price_usd = '0.0203'
+        return jsonResponse(token)
+      }
+      if (c.path.endsWith(`/tokens/${highRiskMint}/info`)) {
+        const info = fixture('fx_skr_info.json')
+        info.data.attributes.coingecko_coin_id = null
+        info.data.attributes.gt_verified = false
+        info.data.attributes.holders.distribution_percentage.top_10 = '100'
+        return jsonResponse(info)
+      }
+      if (c.path.endsWith(`/tokens/${highRiskMint}/pools`)) return jsonResponse(fixture('fx_skr_pools.json'))
+      return undefined
+    },
+  })
+  const wallet = await makeWallet()
+  const { token } = await (await signIn(DEMO, fetchFn, wallet)).json()
+
+  // Creating VERDICT_WORSENS on a High-risk token is refused with 409 condition_already_met and names its short address.
+  const denied = await call(DEMO, fetchFn, 'POST', '/v1/alerts', { token, body: { mint: highRiskMint, type: 'VERDICT_WORSENS' } })
+  assert.equal(denied.status, 409)
+  const deniedBody = await denied.json()
+  assert.equal(deniedBody.code, 'condition_already_met')
+  assert.match(deniedBody.error, /2Q1v…eyo2/)
+  assert.match(deniedBody.error, /already rated High risk/)
+
+  // Monitoring liquidity drop on the exact same High-risk token succeeds.
+  const ok = await call(DEMO, fetchFn, 'POST', '/v1/alerts', { token, body: { mint: highRiskMint, type: 'LIQUIDITY_DROP_PCT', threshold: 25 } })
+  assert.equal(ok.status, 201)
+
+  // A pre-existing legacy VERDICT_WORSENS rule starting at DANGER is detected and flagged in listAlerts + schedule is reported.
+  const store = getStore(DEMO)
+  const legacyDead = {
+    id: 'dead-high-verdict',
+    wallet: wallet.address,
+    mint: highRiskMint,
+    symbol: 'SKR',
+    imageUrl: null,
+    type: 'VERDICT_WORSENS',
+    threshold: 0,
+    baseline: { priceUsd: 0.0203, liquidityUsd: 108.12, verdict: 'DANGER' },
+    enabled: true,
+    createdAt: new Date(NOON).toISOString(),
+    lastCheckedAt: null,
+    lastTriggeredAt: null,
+    lastValue: 3,
+    armed: true,
+  }
+  const existing = JSON.parse(await store.get(`alerts:${wallet.address}`))
+  await store.put(`alerts:${wallet.address}`, JSON.stringify([legacyDead, ...existing]))
+
+  const listed = await (await call(DEMO, fetchFn, 'GET', '/v1/alerts', { token })).json()
+  const flagged = listed.alerts.find((r) => r.id === 'dead-high-verdict')
+  assert.ok(flagged.ineffectiveReason, 'legacy High-risk verdict rule carries an ineffective warning')
+  assert.equal(ineffectiveReasonFor(existing[0]), null)
+  assert.equal(listed.schedule.marketCheckMinutes, 5)
+  assert.equal(listed.schedule.deepScanMinutes, 15)
+  assert.equal(listed.schedule.deepScansPerRound, 2)
+  assert.equal(listed.schedule.queuedDeepScanMints, 1)
+  assert.equal(listed.schedule.estimatedDeepScanMinutes, 15)
+  assert.equal(listed.schedule.sharedDeepScanBudget, true)
+  assert.equal(typeof listed.schedule.lastSuccessfulCheckAt === 'string' || listed.schedule.lastSuccessfulCheckAt === null, true)
+
+  // Test alert body carries the short mint address so lookalikes stay distinguishable.
+  const testEvt = await (await call(DEMO, fetchFn, 'POST', '/v1/alerts/test', { token, body: { mint: highRiskMint } })).json()
+  assert.equal(testEvt.events[0].mint, highRiskMint)
+  assert.match(testEvt.events[0].body, /2Q1v…eyo2/)
+})
+
+test('watchdog: legacy High-risk verdict rule recovers on complete improvement and alerts on subsequent worsening', () => {
+  // Exact replay of the review sequence: High -> Low -> Caution -> High every 3 hours.
+  const t0 = NOON
+  let rule = {
+    id: 'r-high',
+    wallet: 'w',
+    mint: '2Q1vCw4hD1x5Q1y3z7N8b9C2d3E4f5G6h7J8k9Qpeyo2',
+    symbol: 'SKR',
+    imageUrl: null,
+    type: 'VERDICT_WORSENS',
+    threshold: 0,
+    baseline: { priceUsd: 0.02, liquidityUsd: 108, verdict: 'DANGER' },
+    enabled: true,
+    createdAt: new Date(t0).toISOString(),
+    lastCheckedAt: null,
+    lastTriggeredAt: null,
+    lastValue: null,
+    armed: true,
+  }
+  const reading = (verdict, at) => ({
+    at,
+    priceUsd: 0.02,
+    liquidityUsd: 108,
+    xrayAt: at,
+    top10Pct: 50,
+    sellPct: 40,
+    verdict,
+    complete: true,
+    summary: 'Complete scan.',
+  })
+
+  const sequence = ['DANGER', 'SAFE', 'CAUTION', 'DANGER']
+  const events = []
+  let baselineChanges = 0
+  for (let i = 0; i < sequence.length; i++) {
+    const at = t0 + (i + 1) * 3 * 3600_000
+    const res = evaluateReading(rule, reading(sequence[i], at), at)
+    if (res.event) events.push(res.event)
+    if (res.change?.baseline) baselineChanges++
+    if (res.change) rule = { ...rule, ...res.change }
+  }
+  assert.equal(baselineChanges, 3, 'recovered to SAFE, then stepped to CAUTION and DANGER')
+  assert.equal(events.length, 2, 'fired on SAFE->CAUTION and CAUTION->DANGER')
+  assert.match(events[0].body, /2Q1v…eyo2.*Low risk to Caution/)
+  assert.match(events[1].body, /2Q1v…eyo2.*Caution to High risk/)
+})
+
+test('watchdog: LIQUIDITY_DROP_PCT with null/zero initial liquidity reports pending baseline until first positive reading, then arms and fires on drop', async () => {
+  const t0 = NOON
+  let rule = {
+    id: 'r-null-liq',
+    wallet: 'w',
+    mint: '2Q1vCw4hD1x5Q1y3z7N8b9C2d3E4f5G6h7J8k9Qpeyo2',
+    symbol: 'SKR',
+    imageUrl: null,
+    type: 'LIQUIDITY_DROP_PCT',
+    threshold: 25,
+    baseline: { priceUsd: 0.02, liquidityUsd: null, verdict: 'DANGER' },
+    enabled: true,
+    createdAt: new Date(t0).toISOString(),
+    lastCheckedAt: null,
+    lastTriggeredAt: null,
+    lastValue: null,
+    armed: true,
+  }
+  assert.match(pendingBaselineReasonFor(rule), /Waiting for first positive liquidity reading/)
+
+  const mkReading = (liquidityUsd, at) => ({
+    at,
+    priceUsd: 0.02,
+    liquidityUsd,
+    xrayAt: at,
+    top10Pct: 100,
+    sellPct: 50,
+    verdict: 'DANGER',
+    complete: true,
+    summary: 'Thin pool.',
+  })
+
+  // Step 1: null -> still waiting, no useless write
+  const s1 = evaluateReading(rule, mkReading(null, t0 + 3 * 3600_000), t0 + 3 * 3600_000)
+  assert.equal(s1.event, null)
+  assert.equal(s1.change, null)
+  assert.ok(pendingBaselineReasonFor(rule))
+
+  // Step 2: 0 -> still waiting (0 is not a positive baseline), no useless write
+  const s2 = evaluateReading(rule, mkReading(0, t0 + 6 * 3600_000), t0 + 6 * 3600_000)
+  assert.equal(s2.event, null)
+  assert.equal(s2.change, null)
+  assert.ok(pendingBaselineReasonFor(rule))
+
+  // Step 3: 100 -> first positive reading establishes baseline and clears pendingBaselineReason
+  const s3 = evaluateReading(rule, mkReading(100, t0 + 9 * 3600_000), t0 + 9 * 3600_000)
+  assert.equal(s3.event, null)
+  assert.equal(s3.change.baseline.liquidityUsd, 100)
+  rule = { ...rule, ...s3.change }
+  assert.equal(pendingBaselineReasonFor(rule), null, 'active once positive baseline arrives')
+
+  // Step 4: 70 -> 30% drop >= 25% threshold fires
+  const s4 = evaluateReading(rule, mkReading(70, t0 + 12 * 3600_000), t0 + 12 * 3600_000)
+  assert.ok(s4.event)
+  assert.equal(s4.value, 30)
+  assert.equal(s4.change.baseline.liquidityUsd, 70)
+
+  // End-to-end API listAlerts exposes pendingBaselineReason and lastSuccessfulCheckAt
+  const noLiqMint = '3R2wDx5iE2y6R2z4A8P9c3D4e5F6g7H8j9K1m2Rqfzp3'
+  const fetchFn = mockFetch({
+    cg: (c) => {
+      if (c.path.endsWith(`/tokens/${noLiqMint}`)) {
+        const token = fixture('fx_skr_token.json')
+        token.data.attributes.address = noLiqMint
+        token.data.attributes.total_reserve_in_usd = null
+        token.data.attributes.price_usd = '0.02'
+        return jsonResponse(token)
+      }
+      if (c.path.endsWith(`/tokens/${noLiqMint}/info`)) return jsonResponse(fixture('fx_skr_info.json'))
+      if (c.path.endsWith(`/tokens/${noLiqMint}/pools`)) return jsonResponse(fixture('fx_skr_pools.json'))
+      return undefined
+    },
+  })
+  const wallet = await makeWallet()
+  const { token } = await (await signIn(DEMO, fetchFn, wallet)).json()
+  const created = await call(DEMO, fetchFn, 'POST', '/v1/alerts', { token, body: { mint: noLiqMint, type: 'LIQUIDITY_DROP_PCT', threshold: 25 } })
+  assert.equal(created.status, 201)
+  const listed = await created.json()
+  assert.match(listed.alerts[0].pendingBaselineReason, /Waiting for first positive liquidity reading/)
+  assert.equal(listed.schedule.sharedDeepScanBudget, true)
+  assert.ok(listed.schedule.lastSuccessfulCheckAt !== null, 'reading from creation populates lastSuccessfulCheckAt')
+})
+
+test('eventsSince includes equal-timestamp events (>= cutoff) so overlap polling never drops same-millisecond alerts', async () => {
+  const fetchFn = mockFetch()
+  const wallet = await makeWallet()
+  const { token } = await (await signIn(DEMO, fetchFn, wallet)).json()
+  const sent = await (await call(DEMO, fetchFn, 'POST', '/v1/alerts/test', { token, body: { mint: SKR } })).json()
+  const at = sent.events[0].at
+
+  const exact = await (await call(DEMO, fetchFn, 'GET', `/v1/alerts/events?since=${encodeURIComponent(at)}`, { token })).json()
+  assert.equal(exact.events.length, 1)
+  assert.equal(exact.events[0].id, sent.events[0].id)
+
+  const later = new Date(Date.parse(at) + 1000).toISOString()
+  const after = await (await call(DEMO, fetchFn, 'GET', `/v1/alerts/events?since=${encodeURIComponent(later)}`, { token })).json()
+  assert.equal(after.events.length, 0)
 })

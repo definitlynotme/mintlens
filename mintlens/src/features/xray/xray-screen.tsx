@@ -1,7 +1,7 @@
 import Ionicons from '@expo/vector-icons/Ionicons'
 import { useQueryClient } from '@tanstack/react-query'
 import { useRouter } from 'expo-router'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ComponentRef } from 'react'
 import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
@@ -12,7 +12,7 @@ import { Button, Card, Notice, StateView, Txt } from '@/components/ui'
 import { PinTokenButton } from '@/features/home-surfaces/pin-token-button'
 import { useWalletSession } from '@/features/wallet/data-access/use-wallet-session'
 import { ActionBar, ShareSheet, StampSheet, WatchSheet } from '@/features/xray/actions'
-import { BagExitCard, ExtraChecksSection, TopExtraBanners, useXRayExtra } from '@/features/xray/extra-checks'
+import { BagExitCard, ContractIdentityBanner, ExtraChecksSection, useXRayExtra } from '@/features/xray/extra-checks'
 import {
   AboutSection,
   ChartSection,
@@ -229,6 +229,14 @@ export function XRayScreen({
   const [refreshing, setRefreshing] = useState(false)
   const announced = useRef<string | null>(null)
   const openedInitial = useRef(false)
+  const scroller = useRef<ComponentRef<typeof ScrollView>>(null)
+  const extraY = useRef(0)
+  const lookalikeOffsetY = useRef(0)
+
+  function scrollToCompare() {
+    const target = extraY.current + lookalikeOffsetY.current
+    if (target > 0) scroller.current?.scrollTo({ animated: true, y: Math.max(0, target - 12) })
+  }
 
   // "Watch a token you scanned" lands here with the watchdog sheet already open.
   useEffect(() => {
@@ -253,6 +261,7 @@ export function XRayScreen({
       imageUrl: xray.token.imageUrl,
       verdict: xray.risk.verdict,
       score: xray.risk.score,
+      verified: xray.token.verified,
     })
   }, [xray])
 
@@ -326,6 +335,7 @@ export function XRayScreen({
       <ScrollView
         // Without the action bar nothing else keeps the end of the page clear of the system navigation bar.
         contentContainerStyle={[styles.content, !xray && { paddingBottom: insets.bottom + space.xxl }]}
+        ref={scroller}
         refreshControl={
           <RefreshControl
             colors={[colors.mint]}
@@ -346,10 +356,10 @@ export function XRayScreen({
           />
         ) : xray ? (
           <>
+            <ContractIdentityBanner extra={extra} onCompare={scrollToCompare} xray={xray} />
             <Hero xray={xray} />
             {/* CoinGecko asks for credit next to the data it powers: right under the verdict, on the first screen. */}
             <AttributionInline />
-            <TopExtraBanners extra={extra.data} symbol={xray.token.symbol} />
             {xray.risk.incomplete ? (
               <Notice
                 actionLabel={refreshing ? undefined : 'Rescan'}
@@ -368,7 +378,19 @@ export function XRayScreen({
             <ChartSection xray={xray} />
             <StatsGrid xray={xray} />
             <Checklist xray={xray} />
-            <ExtraChecksSection mint={xray.mint} query={extra} />
+            <View
+              onLayout={(event) => {
+                extraY.current = event.nativeEvent.layout.y
+              }}
+            >
+              <ExtraChecksSection
+                mint={xray.mint}
+                onLookalikeLayout={(offsetY) => {
+                  lookalikeOffsetY.current = offsetY
+                }}
+                query={extra}
+              />
+            </View>
             <HoldersSection xray={xray} />
             <FlowSection xray={xray} />
             <LiquiditySection xray={xray} />
@@ -421,10 +443,15 @@ export function XRayScreen({
         <>
           <ActionBar
             bottomInset={insets.bottom}
+            extraChecking={extra.isPending || (extra.isFetching && !extra.data)}
+            extraUnverified={extra.isError || extra.data?.lookalikes.status === 'not_checked'}
+            lookalikeLeader={extra.data?.lookalikes.status === 'lookalikes' ? extra.data.lookalikes.leader : null}
+            onOpenListed={(listedMint) => router.push({ pathname: '/token/[mint]', params: { mint: listedMint } })}
             onShare={() => setSheet('share')}
             onStamp={() => setSheet('stamp')}
             onSwap={() => router.push({ pathname: '/swap', params: { mint: xray.mint } })}
             onWatch={() => setSheet('watch')}
+            unsellable={extra.data?.sellProbe?.status === 'unsellable'}
             watching={watching}
             xray={xray}
           />

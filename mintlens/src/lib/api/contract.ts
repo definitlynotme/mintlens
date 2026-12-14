@@ -543,6 +543,33 @@ export interface AlertRule {
    * crossing, not on every check while the condition holds.
    */
   armed?: boolean
+  /**
+   * Present when a stored rule cannot currently trigger (for example a `VERDICT_WORSENS` rule whose
+   * baseline is already High risk). Clients surface a warning prompting the user to replace it.
+   */
+  ineffectiveReason?: string | null
+  /**
+   * Present when a rule is enabled but waiting for its first valid baseline reading before it can
+   * protect (for example a `LIQUIDITY_DROP_PCT` rule created while reported liquidity is missing or zero).
+   */
+  pendingBaselineReason?: string | null
+}
+
+export interface AlertScheduleInfo {
+  /** How often batched price & liquidity rules are checked on the server, in minutes. */
+  marketCheckMinutes: number
+  /** How often the server runs a deep X-Ray scan round, in minutes. */
+  deepScanMinutes: number
+  /** Maximum distinct tokens deep-scanned per server scan round (shared across all active wallets). */
+  deepScansPerRound: number
+  /** Distinct tokens in this wallet's enabled rules that require a deep X-Ray scan. */
+  queuedDeepScanMints: number
+  /** Minimum server rotation time for this wallet's queued deep-scan tokens, in minutes (longer when shared across wallets). */
+  estimatedDeepScanMinutes: number
+  /** True when `deepScansPerRound` is shared across all active wallets rather than dedicated to one wallet. */
+  sharedDeepScanBudget?: boolean
+  /** ISO timestamp of the most recent successful server check across this wallet's enabled rules, or null if none yet. */
+  lastSuccessfulCheckAt?: string | null
 }
 
 export interface AlertEvent {
@@ -565,6 +592,8 @@ export interface AlertsResponse {
   limit: number
   alerts: AlertRule[]
   events: AlertEvent[]
+  /** Server check cadence and estimated deep-scan cycle for honest latency display. */
+  schedule?: AlertScheduleInfo
 }
 
 export interface AlertCheckResponse {
@@ -588,6 +617,13 @@ export interface AuthSessionResponse {
   expiresAt: string
 }
 
+export type SwapBlockReason =
+  | 'unsellable'
+  | 'transfer_tax'
+  | 'extreme_impact'
+  | 'no_exit_route'
+  | 'extreme_roundtrip_loss'
+
 export interface SwapGuard {
   verdict: RiskVerdict
   score: number
@@ -599,6 +635,10 @@ export interface SwapGuard {
   warnings: string[]
   requiresOverride: boolean
   blocked: boolean
+  /** Why a buy was blocked/paused; null when not blocked. */
+  blockReason?: SwapBlockReason | null
+  /** True on buys when the immediate reverse exit quote could not be verified (timeout or upstream error). */
+  exitUnverified?: boolean
   /**
    * CoinGecko fair-price check: how much worse this route is than CoinGecko's on-chain USD prices for the two tokens,
    * in percent (paying more on a buy, receiving less on a sell; negative = better than CoinGecko's price). The guard
@@ -612,6 +652,35 @@ export interface SwapGuard {
   fairOutUsd?: number | null
 }
 
+export interface SwapValuation {
+  /** `conflict` when Jupiter's reported impact contradicts CoinGecko reference pricing; never fabricated as $0. */
+  status: 'ok' | 'conflict' | 'unavailable'
+  /** Where the output reference value came from; null when conflicting or unavailable. */
+  source: 'coingecko' | 'jupiter' | null
+  /** Input amount reference value in USD. */
+  inUsd: number | null
+  /** Received amount reference value in USD at source price (even when flagged conflicting for transparency). */
+  refOutUsd: number | null
+  /** Explanation shown to the user when valuation is conflicting or unavailable. */
+  note: string | null
+}
+
+export interface SwapExitQuote {
+  status: 'ok' | 'no_route' | 'unavailable'
+  /** The asset the reverse exit quote sells back into (the buy's inputMint). */
+  outputMint: string
+  /** Estimated base units returned if immediately selling the quoted buy output back. */
+  outAmount: string | null
+  /** Estimated USD value returned on immediate exit. */
+  outUsd: number | null
+  /** Jupiter price impact on the reverse exit leg, in percent. */
+  priceImpactPct: number | null
+  /** Round-trip loss vs buy input amount in the same input asset, in percent (positive = loss). */
+  roundTripLossPct: number | null
+  route: string[]
+  summary: string
+}
+
 export interface SwapQuoteResponse {
   inputMint: string
   outputMint: string
@@ -619,9 +688,14 @@ export interface SwapQuoteResponse {
   outAmount: string
   minOutAmount: string
   inUsd: number | null
+  /** Source-attributed reference value of received amount, or null when conflicting/unavailable. */
   outUsd: number | null
   route: string[]
   guard: SwapGuard
+  /** Source-attributed valuation details, separating reference price from Jupiter impact. */
+  valuation?: SwapValuation
+  /** For buys of screened tokens: live reverse Jupiter quote for immediately exiting this exact buy amount. */
+  exitQuote?: SwapExitQuote | null
   /**
    * Opaque Jupiter quote carrying a MintLens seal, passed back unchanged to /v1/swap/build. An edited quote is
    * refused (403 `quote_tampered`), and so is one older than five minutes (410 `quote_expired`).

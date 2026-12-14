@@ -1,7 +1,17 @@
 // Guarded swap: the CoinGecko fair-price check, the sell side (exit from an alert) and SKR as a pay-with token.
 import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
-import { FAIR_MIN_LEG_USD, FAIR_MIN_OUT_UNITS, FAIR_OVERRIDE_PCT, FAIR_WARN_PCT, buildGuard, fairPriceOf } from '../src/swap.ts'
+import {
+  EXTREME_IMPACT_BLOCK_PCT,
+  EXTREME_ROUNDTRIP_LOSS_BLOCK_PCT,
+  FAIR_MIN_LEG_USD,
+  FAIR_MIN_OUT_UNITS,
+  FAIR_OVERRIDE_PCT,
+  FAIR_WARN_PCT,
+  buildGuard,
+  buildValuation,
+  fairPriceOf,
+} from '../src/swap.ts'
 import { handleRequest } from '../src/worker.ts'
 import { BONK, SKR, TEST_KEY, USDC, WSOL, fixture, jsonResponse, makeWallet, mockFetch, resetAll } from './helpers.mjs'
 
@@ -224,7 +234,13 @@ test('a sell of a token nobody can buy back is still allowed: the unsellable blo
 // ── SKR as a pay-with token ──────────────────────────────────────────────────
 
 test('paying with SKR checks the token being bought, not SKR', async () => {
-  const fetchFn = mockFetch({ jupiter: (c) => (c.path.endsWith('/quote') ? jsonResponse(jupQuote(SKR, BONK, '1000000000', '448000000000')) : undefined) })
+  const fetchFn = mockFetch({
+    jupiter: (c) => {
+      if (!c.path.endsWith('/quote')) return undefined
+      if (c.query.inputMint === SKR) return jsonResponse(jupQuote(SKR, BONK, '1000000000', '448000000000'))
+      return jsonResponse(jupQuote(BONK, SKR, '448000000000', '992000000'))
+    },
+  })
   const q = await (await call(DEMO, fetchFn, 'GET', quoteUrl(SKR, BONK, '1000000000'))).json()
   const infos = fetchFn.cgCalls().filter((c) => c.path.endsWith('/info'))
   assert.ok(infos.some((c) => c.path.includes(BONK)))
@@ -232,6 +248,7 @@ test('paying with SKR checks the token being bought, not SKR', async () => {
   // 1,000 SKR ≈ $8.73 at CoinGecko for 4,480,000 BONK ≈ $8.73.
   assert.ok(Math.abs(q.guard.premiumVsCoinGeckoPct) < 0.5, `premium ${q.guard.premiumVsCoinGeckoPct}`)
   assert.equal(q.guard.verdict === 'UNKNOWN', false)
+  assert.equal(q.exitQuote.status, 'ok')
 })
 
 test('receiving SKR for a long-tail token X-Rays the token sold, as a sell', async () => {
@@ -248,4 +265,181 @@ test('SKR against SOL or USDC is still X-Rayed: it is not a major', async () => 
   const q = await (await call(DEMO, fetchFn, 'GET', quoteUrl(WSOL, SKR, '100000000'))).json()
   assert.ok(fetchFn.cgCalls().some((c) => c.path.endsWith(`/tokens/${SKR}/info`)))
   assert.equal(q.guard.verdict, 'SAFE')
+})
+
+// ── Valuation conflicts, reverse exit quotes, and quote/build parity ─────────
+
+test('extreme 100% impact with contradicting CoinGecko price flags conflict, never shows $0, and blocks buy identically at quote and build', async () => {
+  // Mirrors the real lookalike SKR bug: 0.1 SOL ($5.75) -> 283.93 SKR valued at $5.75 on CoinGecko,
+  // while Jupiter reports 100% priceImpactPct.
+  const rows = { [WSOL]: tokenRow(WSOL, 'SOL', 9, 57.5), [SKR]: tokenRow(SKR, 'SKR', 6, 0.02025) }
+  const fetchFn = mockFetch({
+    cg: multiFrom(rows),
+    jupiter: (c) => {
+      if (!c.path.endsWith('/quote')) return undefined
+      if (c.query.inputMint === WSOL) {
+        return jsonResponse(jupQuote(WSOL, SKR, '100000000', '283930000', { priceImpactPct: '1.0', swapUsdValue: '5.75' }))
+      }
+      // Reverse exit quote returns no route.
+      return jsonResponse({ errorCode: 'COULD_NOT_FIND_ANY_ROUTE' }, 400)
+    },
+  })
+  const res = await call(DEMO, fetchFn, 'GET', quoteUrl(WSOL, SKR, '100000000'))
+  assert.equal(res.status, 200)
+  const q = await res.json()
+  assert.equal(q.outUsd, null, 'never fabricates $0.00 from inUsd * (1 - 100%)')
+  assert.equal(q.valuation.status, 'conflict')
+  assert.equal(q.valuation.refOutUsd, 5.75)
+  assert.match(q.valuation.note, /Cannot value reliably/)
+  assert.equal(q.exitQuote.status, 'no_route')
+  assert.equal(q.guard.blocked, true)
+  assert.equal(q.guard.blockReason, 'extreme_impact')
+  assert.equal(q.guard.priceImpactPct, 100)
+
+  // /v1/swap/build enforces the exact same block even when override is true.
+  const wallet = await makeWallet()
+  const built = await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote: q.quote, userPublicKey: wallet.address, override: true } })
+  assert.equal(built.status, 403)
+  assert.equal((await built.json()).code, 'swap_blocked')
+
+  // Editing or stripping the sealed exit/valuation check breaks the HMAC seal.
+  const seal = q.quote._mintlens
+  const tamperedExit = { ...q.quote, _mintlens: { ...seal, exit: { status: 'ok', roundTripLossPct: 0.5 } } }
+  assert.equal((await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote: tamperedExit, userPublicKey: wallet.address, override: true } })).status, 403)
+  const { val: _dropVal, ...withoutVal } = seal
+  assert.equal((await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote: { ...q.quote, _mintlens: withoutVal }, userPublicKey: wallet.address, override: true } })).status, 403)
+})
+
+test('reverse exit quote measures round-trip exitability: healthy buys pass, no-route and >=90% loss buys pause, sells stay open', async () => {
+  const wallet = await makeWallet()
+  // 1. Healthy buy: 0.1 SOL -> SKR -> 0.099 SOL back (1% round-trip loss) passes quote and build.
+  const healthyFetch = mockFetch({
+    jupiter: (c) => {
+      if (!c.path.endsWith('/quote')) return undefined
+      if (c.query.inputMint === WSOL) return jsonResponse(jupQuote(WSOL, SKR, '100000000', '697287859', { priceImpactPct: '0.004' }))
+      return jsonResponse(jupQuote(SKR, WSOL, '697287859', '99000000', { priceImpactPct: '0.005' }))
+    },
+  })
+  const healthy = await (await call(DEMO, healthyFetch, 'GET', quoteUrl(WSOL, SKR, '100000000'))).json()
+  assert.equal(healthy.valuation.status, 'ok')
+  assert.equal(healthy.valuation.source, 'coingecko')
+  assert.ok(healthy.outUsd > 5)
+  assert.equal(healthy.exitQuote.status, 'ok')
+  assert.equal(healthy.exitQuote.roundTripLossPct, 1)
+  assert.equal(healthy.guard.blocked, false)
+  assert.equal((await call(DEMO, healthyFetch, 'POST', '/v1/swap/build', { body: { quote: healthy.quote, userPublicKey: wallet.address } })).status, 200)
+
+  // 2. Normal buy quote but reverse exit has no route -> paused identically at quote and build.
+  resetAll()
+  const trapFetch = mockFetch({
+    jupiter: (c) => {
+      if (!c.path.endsWith('/quote')) return undefined
+      if (c.query.inputMint === WSOL) return jsonResponse(jupQuote(WSOL, SKR, '100000000', '697287859', { priceImpactPct: '0.01' }))
+      return jsonResponse({ errorCode: 'COULD_NOT_FIND_ANY_ROUTE' }, 400)
+    },
+  })
+  const noExit = await (await call(DEMO, trapFetch, 'GET', quoteUrl(WSOL, SKR, '100000000'))).json()
+  assert.equal(noExit.exitQuote.status, 'no_route')
+  assert.equal(noExit.guard.blocked, true)
+  assert.equal(noExit.guard.blockReason, 'no_exit_route')
+  const noExitBuild = await call(DEMO, trapFetch, 'POST', '/v1/swap/build', { body: { quote: noExit.quote, userPublicKey: wallet.address, override: true } })
+  assert.equal(noExitBuild.status, 403)
+  assert.equal((await noExitBuild.json()).code, 'swap_blocked')
+
+  // 3. Reverse exit returns <10% of input (>=90% round-trip loss) -> paused identically at quote and build.
+  resetAll()
+  const wipeoutFetch = mockFetch({
+    jupiter: (c) => {
+      if (!c.path.endsWith('/quote')) return undefined
+      if (c.query.inputMint === WSOL) return jsonResponse(jupQuote(WSOL, SKR, '100000000', '697287859', { priceImpactPct: '0.02' }))
+      return jsonResponse(jupQuote(SKR, WSOL, '697287859', '5000000', { priceImpactPct: '0.95' }))
+    },
+  })
+  const wipeout = await (await call(DEMO, wipeoutFetch, 'GET', quoteUrl(WSOL, SKR, '100000000'))).json()
+  assert.equal(wipeout.exitQuote.status, 'ok')
+  assert.ok(wipeout.exitQuote.roundTripLossPct >= EXTREME_ROUNDTRIP_LOSS_BLOCK_PCT)
+  assert.equal(wipeout.guard.blocked, true)
+  assert.equal(wipeout.guard.blockReason, 'extreme_roundtrip_loss')
+  assert.equal((await call(DEMO, wipeoutFetch, 'POST', '/v1/swap/build', { body: { quote: wipeout.quote, userPublicKey: wallet.address, override: true } })).status, 403)
+
+  // 4. Selling out of an existing position is NEVER blocked, even at extreme 100% impact.
+  resetAll()
+  const sellFetch = mockFetch({
+    jupiter: (c) => (c.path.endsWith('/quote') ? jsonResponse(jupQuote(SKR, WSOL, '697287859', '1000000', { priceImpactPct: '1.0' })) : undefined),
+  })
+  const sell = await (await call(DEMO, sellFetch, 'GET', quoteUrl(SKR, WSOL, '697287859'))).json()
+  assert.equal(sell.exitQuote, null, 'sells do not run a reverse exit check')
+  assert.equal(sell.guard.blocked, false, 'existing holders can always exit')
+  assert.equal(sell.guard.requiresOverride, true)
+  assert.equal((await call(DEMO, sellFetch, 'POST', '/v1/swap/build', { body: { quote: sell.quote, userPublicKey: wallet.address, override: true } })).status, 200)
+})
+
+test('swap handles no-route (422), upstream timeout (502), and expired quotes (410) cleanly', async () => {
+  // No route on forward quote
+  const noRouteFetch = mockFetch({ jupiter: () => jsonResponse({ errorCode: 'COULD_NOT_FIND_ANY_ROUTE' }, 400) })
+  const noRoute = await call(DEMO, noRouteFetch, 'GET', quoteUrl(WSOL, SKR, '100000000'))
+  assert.equal(noRoute.status, 422)
+  assert.equal((await noRoute.json()).code, 'no_route')
+
+  // Timeout / network abort on Jupiter
+  resetAll()
+  const timeoutFetch = mockFetch({
+    jupiter: () => {
+      const err = new Error('The operation was aborted')
+      err.name = 'AbortError'
+      throw err
+    },
+  })
+  const timedOut = await call(DEMO, timeoutFetch, 'GET', quoteUrl(WSOL, SKR, '100000000'))
+  assert.equal(timedOut.status, 502)
+  assert.equal((await timedOut.json()).code, 'swap_unavailable')
+
+  // Valuation helper directly: never returns $0 on extreme impact even without CoinGecko prices
+  const v = buildValuation({
+    checked: true,
+    tradeUsd: 10,
+    priceImpactPct: EXTREME_IMPACT_BLOCK_PCT,
+    inAmount: '100000000',
+    outAmount: '1000000',
+    inputToken: undefined,
+    outputToken: undefined,
+  })
+  assert.equal(v.status, 'unavailable')
+  assert.equal(v.refOutUsd, null)
+})
+
+test('unverified reverse exit quote (timeout/error) never passes green: warns, sets exitUnverified, and requires explicit override at quote and build', async () => {
+  const wallet = await makeWallet()
+  const fetchFn = mockFetch({
+    jupiter: (c) => {
+      if (!c.path.endsWith('/quote')) return undefined
+      if (c.query.inputMint === WSOL) return jsonResponse(jupQuote(WSOL, SKR, '100000000', '697287859', { priceImpactPct: '0.004' }))
+      const err = new Error('Reverse quote timed out')
+      err.name = 'AbortError'
+      throw err
+    },
+  })
+  const res = await call(DEMO, fetchFn, 'GET', quoteUrl(WSOL, SKR, '100000000'))
+  assert.equal(res.status, 200)
+  const q = await res.json()
+  assert.equal(q.exitQuote.status, 'unavailable')
+  assert.equal(q.guard.verdict, 'SAFE')
+  assert.equal(q.guard.blocked, false)
+  assert.equal(q.guard.exitUnverified, true)
+  assert.equal(q.guard.requiresOverride, true)
+  assert.match(q.guard.warnings.join(' '), /Immediate exit quote could not be verified/)
+
+  // Building without explicit override is refused with 409 override_required.
+  const refused = await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote: q.quote, userPublicKey: wallet.address } })
+  assert.equal(refused.status, 409)
+  assert.equal((await refused.json()).code, 'override_required')
+
+  // Explicit override allows building.
+  const allowed = await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote: q.quote, userPublicKey: wallet.address, override: true } })
+  assert.equal(allowed.status, 200)
+
+  // Tampering the sealed exit status from unavailable -> ok is caught by the HMAC seal.
+  const seal = q.quote._mintlens
+  const tampered = { ...q.quote, _mintlens: { ...seal, exit: { status: 'ok', roundTripLossPct: 0.2 } } }
+  assert.equal((await call(DEMO, fetchFn, 'POST', '/v1/swap/build', { body: { quote: tampered, userPublicKey: wallet.address } })).status, 403)
 })

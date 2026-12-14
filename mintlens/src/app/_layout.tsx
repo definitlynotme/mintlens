@@ -134,6 +134,7 @@ function AppServices() {
       }
       setTimeout(() => {
         if (route.kind === 'exit') router.push(route.href)
+        else if (route.kind === 'alerts') router.push('/alerts')
         else router.push({ pathname: '/token/[mint]', params: { mint: route.mint } })
       }, 60)
     }

@@ -211,7 +211,7 @@ export function useWalletSession() {
       signature: base64.decode(signature),
     })
     saveSession(session.wallet, { token: session.token, expiresAt: session.expiresAt })
-    startAlertCursor(challenge.issuedAt)
+    startAlertCursor(challenge.issuedAt, session.wallet)
     void registerWatchdogTask()
     return { wallet: session.wallet, token: session.token }
   }

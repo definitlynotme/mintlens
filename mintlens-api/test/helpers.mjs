@@ -153,7 +153,21 @@ export function mockFetch({ cg, rpc = {}, jupiter } = {}) {
     if (url.host === 'lite-api.jup.ag' || url.host === 'api.jup.ag') {
       const custom = jupiter ? await jupiter(call) : undefined
       if (custom) return custom
-      if (url.pathname.endsWith('/quote')) return jsonResponse(fixture('jup_quote.json'))
+      if (url.pathname.endsWith('/quote')) {
+        const fx = fixture('jup_quote.json')
+        if (call.query.inputMint === fx.outputMint && call.query.outputMint === fx.inputMint) {
+          return jsonResponse({
+            ...fx,
+            inputMint: call.query.inputMint,
+            outputMint: call.query.outputMint,
+            inAmount: call.query.amount ?? fx.outAmount,
+            outAmount: '99500000',
+            otherAmountThreshold: '98505000',
+            priceImpactPct: '0.005',
+          })
+        }
+        return jsonResponse(fx)
+      }
       if (url.pathname.endsWith('/swap')) return jsonResponse(fixture('jup_swap.json'))
       return jsonResponse({ error: 'not found' }, 404)
     }

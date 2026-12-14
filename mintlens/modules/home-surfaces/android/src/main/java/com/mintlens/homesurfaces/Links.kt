@@ -11,8 +11,22 @@ internal object Links {
   const val SCAN = "mintlens://scan"
   const val PASTE = "mintlens://paste?auto=1"
   const val WATCHDOGS = "mintlens://alerts"
+  const val COINGECKO_API = "https://www.coingecko.com/en/api"
 
   fun token(mint: String): String = "mintlens://token/${Uri.encode(mint)}"
+
+  /** Opens an external web URL (such as the CoinGecko attribution link) in the user's browser. */
+  fun externalPending(context: Context, url: String, requestCode: Int): PendingIntent {
+    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return PendingIntent.getActivity(
+      context,
+      requestCode,
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+  }
 
   /**
    * An explicit VIEW intent for MintLens' own launcher activity: the deep link cannot be picked up by another app,

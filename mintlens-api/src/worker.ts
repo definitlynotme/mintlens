@@ -1,5 +1,6 @@
 import { checkAlerts, createAlert, deleteAlert, eventsSince, listAlerts, runScheduledChecks, sendTestAlert, updateAlert } from './alerts.ts'
 import { issueNonce, requireSession, verifySignIn } from './auth.ts'
+import { benchmarkProtocolCanonical, buildBenchmarkReport, warmBenchmarkCache } from './benchmark.ts'
 import { ATTRIBUTION, type ApiError, type HealthResponse } from './contract.ts'
 import { createCtx, memo, type Ctx } from './ctx.ts'
 import { sessionsConfigured, type Env } from './env.ts'
@@ -31,7 +32,7 @@ import { buildWalletAudit } from './wallet.ts'
 import { buildOhlcv, buildXRay, buildXRayExtra, extraCacheControl, isSettled, parseRange } from './xray.ts'
 
 // Not exported: workerd treats every named export of the main module as an entrypoint and refuses one that is not a handler.
-const VERSION = '1.1.0'
+const VERSION = '1.1.1'
 
 interface ExecutionContextLike {
   waitUntil(work: Promise<unknown>): void
@@ -175,7 +176,11 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
     // Built from storage rather than static: it counts against the same per-device read limit as the API.
     const wait = rateLimit(`r:${clientKey(request)}`, 180, 60_000)
     if (wait !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(wait) })
-    return html(trackRecordPage(await buildTrackReport(ctx)), 300)
+    const [report, benchmark] = await Promise.all([
+      buildTrackReport(ctx),
+      buildBenchmarkReport(ctx, { maxWarmDays: 0 }).catch(() => null),
+    ])
+    return html(trackRecordPage(report, benchmark), 300)
   }
   if (method === 'GET' && seg[0] === 'token' && seg.length === 2) {
     const ip = clientKey(request)
@@ -208,6 +213,23 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
     if (path === '/v1/track-record') return json(await buildTrackReport(ctx), 200, { 'Cache-Control': 'public, max-age=60' })
     // A few kilobytes for the app's card, from the same report (one build a minute per isolate).
     if (path === '/v1/track-record/card') return json(await trackCard(ctx), 200, { 'Cache-Control': 'public, max-age=60' })
+    if (path === '/v1/track-record/benchmark/protocol') {
+      const canonical = await benchmarkProtocolCanonical()
+      return new Response(canonical.body, {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+          'Access-Control-Allow-Origin': '*',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Content-SHA256': canonical.sha256,
+        },
+      })
+    }
+    if (path === '/v1/track-record/benchmark') {
+      const wait = rateLimit(`x:${ip}`, 30, 60_000)
+      if (wait !== null) return errorJson(429, TOO_MANY, 'client_rate_limited', { 'Retry-After': String(wait) })
+      return json(await buildBenchmarkReport(ctx), 200, { 'Cache-Control': 'public, max-age=60' })
+    }
     if (path === '/v1/track-record/method') {
       // Exactly the bytes the method's on-chain hash was taken of.
       const canonical = await trackMethodCanonical()
@@ -357,6 +379,7 @@ export async function handleRequest(request: Request, env: Env, fetchFn?: FetchL
 async function runCron(ctx: Ctx, spent: () => number, scheduledTime?: number): Promise<void> {
   await runScheduledChecks(ctx).catch((error) => console.error('mintlens-api watchdog round failed:', error instanceof Error ? error.message : 'unknown'))
   await runTrackRecord(ctx, { spent, scheduledTime }).catch((error) => console.error('mintlens-api track record round failed:', error instanceof Error ? error.message : 'unknown'))
+  await warmBenchmarkCache(ctx, spent).catch((error) => console.error('mintlens-api benchmark cache warm failed:', error instanceof Error ? error.message : 'unknown'))
 }
 
 export default {

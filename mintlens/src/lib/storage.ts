@@ -32,6 +32,8 @@ export interface ScanRecord {
   imageUrl: string | null
   verdict: RiskVerdict
   score: number
+  /** Listed on CoinGecko when scanned; omitted on records saved before this field existed. */
+  verified?: boolean
   at: number
 }
 
@@ -64,8 +66,10 @@ export const $stamps = persistentAtom<StampRecord[]>('stamps.v1', [])
 export const $sessions = persistentAtom<Record<string, SessionRecord>>('sessions.v1', {})
 /** Optional API endpoint override (Settings → Advanced). Empty string = use the built-in endpoint. */
 export const $apiBaseOverride = persistentAtom<string>('api-base.v1', '')
-/** ISO timestamp of the newest alert event already turned into a notification. */
+/** ISO timestamp of the newest alert event processed for the active wallet (legacy mirror). */
 export const $alertCursor = persistentAtom<string>('alert-cursor.v1', '')
+/** Per-wallet alert high-water ISO timestamps keyed by wallet address. */
+export const $alertCursors = persistentAtom<Record<string, string>>('alert-cursors.v2', {})
 /** Wallet whose alerts the background task should poll. */
 export const $alertWallet = persistentAtom<string>('alert-wallet.v1', '')
 /** The wallet account last connected, to notice when the wallet hands MintLens a different one. */
