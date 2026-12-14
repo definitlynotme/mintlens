@@ -97,6 +97,49 @@ const MAX_DELIVERED_IDS_PER_WALLET = 250
 /** Overlap lookback when querying server events so late-arriving or same-timestamp events are never skipped. */
 export const ALERT_OVERLAP_WINDOW_MS = 10 * 60 * 1000
 
+/**
+ * In-memory delivered IDs per wallet, populated immediately after the OS accepts a notification.
+ * Prevents duplicate delivery if persisting `watchdog-wallet-state.v2` fails transiently right after
+ * `scheduleNotificationAsync` succeeds, and flushes back to disk on the next poll.
+ */
+const deliveredMemory = new Map<string, Set<string>>()
+const dirtyWalletStates = new Set<string>()
+const pollingByWallet = new Map<string, Promise<AlertEvent[]>>()
+
+function rememberDeliveredInMemory(wallet: string, ids: Iterable<string>): void {
+  if (!wallet) return
+  let set = deliveredMemory.get(wallet)
+  if (!set) {
+    set = new Set<string>()
+    deliveredMemory.set(wallet, set)
+  }
+  for (const id of ids) {
+    if (id) set.add(id)
+  }
+  if (set.size > MAX_DELIVERED_IDS_PER_WALLET) {
+    const trimmed = [...set].slice(set.size - MAX_DELIVERED_IDS_PER_WALLET)
+    deliveredMemory.set(wallet, new Set(trimmed))
+  }
+}
+
+function summaryFingerprint(ids: string[]): string {
+  const text = [...ids].sort().join(',')
+  let h = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return (h >>> 0).toString(16).padStart(8, '0')
+}
+
+export function eventNotificationIdentifier(wallet: string, eventId: string): string {
+  return `watchdog:${wallet || 'default'}:${eventId}`
+}
+
+export function summaryNotificationIdentifier(wallet: string, eventIds: string[]): string {
+  return `watchdog-summary:${wallet || 'default'}:${summaryFingerprint(eventIds)}`
+}
+
 interface PendingNotificationRecord {
   wallet: string
   event: AlertEvent
@@ -156,17 +199,22 @@ function readAllWalletStates(): Record<string, WalletNotificationState> {
 
 function readWalletState(wallet: string): WalletNotificationState {
   const existing = readAllWalletStates()[wallet]
-  if (existing) return existing
+  const mem = deliveredMemory.get(wallet)
+  if (existing) {
+    if (!mem || mem.size === 0) return existing
+    return { ...existing, delivered: [...new Set([...existing.delivered, ...mem])] }
+  }
   const storedCursor = $alertCursors?.get?.()[wallet]
   return {
     cursor: typeof storedCursor === 'string' ? storedCursor : '',
     floor: null,
-    delivered: [],
+    delivered: mem ? [...mem] : [],
   }
 }
 
 function writeWalletState(wallet: string, state: WalletNotificationState): boolean {
-  const unique = [...new Set(state.delivered)]
+  const mem = deliveredMemory.get(wallet)
+  const unique = [...new Set([...state.delivered, ...(mem ?? [])])]
   const bounded =
     unique.length > MAX_DELIVERED_IDS_PER_WALLET ? unique.slice(unique.length - MAX_DELIVERED_IDS_PER_WALLET) : unique
   const normalized: WalletNotificationState = {
@@ -178,7 +226,9 @@ function writeWalletState(wallet: string, state: WalletNotificationState): boole
     const all = readAllWalletStates()
     all[wallet] = normalized
     storage.set(WALLET_STATE_KEY, JSON.stringify(all))
+    dirtyWalletStates.delete(wallet)
   } catch {
+    dirtyWalletStates.add(wallet)
     return false
   }
   try {
@@ -244,21 +294,89 @@ function writePending(records: Record<string, PendingNotificationRecord>): boole
   }
 }
 
-function markDelivered(wallet: string, ids: string[]): void {
-  if (!wallet || ids.length === 0) return
-  const state = readWalletState(wallet)
-  const delivered = [...state.delivered, ...ids]
-  const pending = readPending()
+function upsertPendingRecords(wallet: string, items: AlertEvent[], now: number): boolean {
+  if (items.length === 0) return true
+  const current = readPending(now)
   let changed = false
-  for (const id of ids) {
-    const key = pendingKey(wallet, id)
-    if (key in pending) {
-      delete pending[key]
+  for (const event of items) {
+    const key = pendingKey(wallet, event.id)
+    if (!(key in current)) {
+      current[key] = { wallet, event, queuedAt: now }
       changed = true
     }
   }
-  if (changed) writePending(pending)
+  return changed ? writePending(current) : true
+}
+
+function removePendingRecords(wallet: string, ids: Iterable<string>, now = Date.now()): boolean {
+  const list = [...ids]
+  if (list.length === 0) return true
+  const current = readPending(now)
+  let changed = false
+  for (const id of list) {
+    const key = pendingKey(wallet, id)
+    if (key in current) {
+      delete current[key]
+      changed = true
+    }
+  }
+  return changed ? writePending(current) : true
+}
+
+function markDelivered(wallet: string, ids: string[]): void {
+  if (!wallet || ids.length === 0) return
+  rememberDeliveredInMemory(wallet, ids)
+  const state = readWalletState(wallet)
+  const delivered = [...state.delivered, ...ids]
   writeWalletState(wallet, { ...state, delivered })
+  removePendingRecords(wallet, ids)
+}
+
+/**
+ * Reconciles events already present in Android's presented/scheduled notification lists so a crash or
+ * power loss between `scheduleNotificationAsync` and persisting local wallet state does not duplicate them.
+ */
+async function readOsDeliveredEventIds(wallet: string): Promise<string[]> {
+  if (!wallet) return []
+  const ids = new Set<string>()
+  const prefix = `watchdog:${wallet}:`
+  const inspectRequest = (request: { identifier?: unknown; content?: { data?: unknown } } | null | undefined) => {
+    if (!request) return
+    const identifier = typeof request.identifier === 'string' ? request.identifier : ''
+    const data = request.content?.data as Record<string, unknown> | undefined
+    const dataWallet = typeof data?.wallet === 'string' ? data.wallet : ''
+    const belongsToWallet =
+      dataWallet === wallet || identifier.startsWith(prefix) || identifier.startsWith(`watchdog-summary:${wallet}:`)
+    if (!belongsToWallet) return
+    if (identifier.startsWith(prefix)) {
+      const parsedId = identifier.slice(prefix.length)
+      if (parsedId) ids.add(parsedId)
+    }
+    if (typeof data?.eventId === 'string' && data.eventId) ids.add(data.eventId)
+    if (Array.isArray(data?.eventIds)) {
+      for (const item of data.eventIds) if (typeof item === 'string' && item) ids.add(item)
+    }
+  }
+
+  const presentedFn = (
+    Notifications as {
+      getPresentedNotificationsAsync?: () => Promise<
+        { request?: { identifier?: unknown; content?: { data?: unknown } } }[]
+      >
+    }
+  ).getPresentedNotificationsAsync
+  const scheduledFn = (
+    Notifications as {
+      getAllScheduledNotificationsAsync?: () => Promise<{ identifier?: unknown; content?: { data?: unknown } }[]>
+    }
+  ).getAllScheduledNotificationsAsync
+  const [presented, scheduled] = await Promise.all([
+    presentedFn ? presentedFn().catch(() => []) : Promise.resolve([]),
+    scheduledFn ? scheduledFn().catch(() => []) : Promise.resolve([]),
+  ])
+  for (const item of presented) inspectRequest(item?.request)
+  for (const req of scheduled) inspectRequest(req)
+  return [...ids]
 }
 
 function readMutes(): Record<string, number> {
@@ -345,6 +463,7 @@ export const NOTIFICATION_ATTRIBUTION = 'Data: CoinGecko · On-chain: GeckoTermi
 export const MAX_INDIVIDUAL_NOTIFICATIONS = 4
 
 export interface PlannedNotification {
+  identifier: string
   kind: 'single' | 'summary'
   eventIds: string[]
   title: string
@@ -354,12 +473,16 @@ export interface PlannedNotification {
   data: Record<string, unknown>
 }
 
-/** Builds one local notification payload with short mint disambiguation and dual data attribution. */
-export function buildEventNotification(event: AlertEvent): PlannedNotification {
+/** Builds one local notification payload with deterministic OS identifier, short mint disambiguation, and dual data attribution. */
+export function buildEventNotification(
+  event: AlertEvent,
+  wallet = event.wallet || $alertWallet.get(),
+): PlannedNotification {
   const shortMint = shortAddress(event.mint, 4)
   const title = event.title.includes(shortMint) ? event.title : `${event.title} · ${shortMint}`
   const baseBody = event.body.includes(shortMint) ? event.body : `${event.symbol} (${shortMint}): ${event.body}`
   return {
+    identifier: eventNotificationIdentifier(wallet, event.id),
     kind: 'single',
     eventIds: [event.id],
     title,
@@ -367,10 +490,12 @@ export function buildEventNotification(event: AlertEvent): PlannedNotification {
     channelId: isCritical(event) ? CRITICAL_CHANNEL : WATCHDOG_CHANNEL,
     categoryIdentifier: offersExit(event) ? WATCHDOG_EXIT_CATEGORY : WATCHDOG_CATEGORY,
     data: {
+      wallet,
       mint: event.mint,
       symbol: event.symbol,
       shortAddress: shortMint,
       eventId: event.id,
+      eventIds: [event.id],
       type: event.type,
       url: `mintlens://token/${event.mint}`,
     },
@@ -382,10 +507,11 @@ export function buildEventNotification(event: AlertEvent): PlannedNotification {
  * Up to 4 events are shown individually; 5+ events (e.g. 6 arriving together) deliver the 3 highest-priority
  * recent alerts individually plus 1 clear batch summary notification so nothing is silently dropped.
  */
-export function planNotificationBatch(events: AlertEvent[]): PlannedNotification[] {
+export function planNotificationBatch(events: AlertEvent[], wallet?: string): PlannedNotification[] {
   if (events.length === 0) return []
+  const owner = wallet || events[0].wallet || $alertWallet.get()
   if (events.length <= MAX_INDIVIDUAL_NOTIFICATIONS) {
-    return events.map(buildEventNotification)
+    return events.map((event) => buildEventNotification(event, event.wallet || owner))
   }
   const keepCount = MAX_INDIVIDUAL_NOTIFICATIONS - 1
   // Prioritize critical collapse events, then newest first.
@@ -393,30 +519,35 @@ export function planNotificationBatch(events: AlertEvent[]): PlannedNotification
   const highlighted = ranked.slice(0, keepCount)
   const overflow = ranked.slice(keepCount)
   const overflowCount = overflow.length
+  const overflowIds = overflow.map((event) => event.id)
   const tokenLabels = [...new Set(events.map((event) => `${event.symbol} (${shortAddress(event.mint, 4)})`))]
   const listedTokens =
     tokenLabels.length > 4
       ? `${tokenLabels.slice(0, 4).join(', ')} +${tokenLabels.length - 4} more`
       : tokenLabels.join(', ')
   const summary: PlannedNotification = {
+    identifier: summaryNotificationIdentifier(owner, overflowIds),
     kind: 'summary',
-    eventIds: overflow.map((event) => event.id),
+    eventIds: overflowIds,
     title: `${events.length} MintLens watchdog alerts`,
     body: `${listedTokens} (${overflowCount} more in Watchdogs). Tap to review · ${NOTIFICATION_ATTRIBUTION}`,
     channelId: events.some(isCritical) ? CRITICAL_CHANNEL : WATCHDOG_CHANNEL,
     data: {
+      wallet: owner,
       kind: 'summary',
       count: events.length,
+      eventIds: overflowIds,
       mints: [...new Set(events.map((event) => event.mint))],
       url: 'mintlens://alerts',
     },
   }
-  return [...highlighted.map(buildEventNotification), summary]
+  return [...highlighted.map((event) => buildEventNotification(event, event.wallet || owner)), summary]
 }
 
 async function schedulePlanned(item: PlannedNotification): Promise<void> {
   await ensureChannel()
   await Notifications.scheduleNotificationAsync({
+    identifier: item.identifier,
     content: {
       title: item.title,
       body: item.body,
@@ -428,8 +559,9 @@ async function schedulePlanned(item: PlannedNotification): Promise<void> {
 }
 
 export async function notifyEvent(event: AlertEvent): Promise<void> {
-  await schedulePlanned(buildEventNotification(event))
-  markDelivered(event.wallet || $alertWallet.get(), [event.id])
+  const owner = event.wallet || $alertWallet.get()
+  await schedulePlanned(buildEventNotification(event, owner))
+  markDelivered(owner, [event.id])
 }
 
 /** Reads the token address a tapped notification points at. */
@@ -473,27 +605,32 @@ export function responseKey(response: Notifications.NotificationResponse): strin
   return `${response.notification.request.identifier}:${response.actionIdentifier}`
 }
 
-let polling: Promise<AlertEvent[]> | null = null
-
-async function collect(evaluate: boolean): Promise<AlertEvent[]> {
-  const wallet = $alertWallet.get()
+async function collect(wallet: string, evaluate: boolean): Promise<AlertEvent[]> {
   const session = getSession(wallet)
   if (!session) return []
 
-  // Ask the server to evaluate this wallet's rules now, then query with a per-wallet overlap window
-  // and deduplicate strictly by event ID so late-arriving, equal-timestamp, or wallet-switched events are never skipped.
+  // Ask the server to evaluate this wallet's rules now, then query with a per-wallet 10-minute overlap window
+  // and deduplicate strictly by event ID so late-arriving (within 10m), equal-timestamp, or wallet-switched
+  // events are delivered without skipping or cross-wallet contention.
   if (evaluate) await api.checkAlerts(session.token).catch(() => undefined)
   const now = Date.now()
+
+  // Reconcile against OS presented/scheduled notifications so power loss after scheduling never duplicates alerts.
+  const osDelivered = await readOsDeliveredEventIds(wallet)
+  if (osDelivered.length > 0) {
+    rememberDeliveredInMemory(wallet, osDelivered)
+    removePendingRecords(wallet, osDelivered, now)
+  }
+
   const walletState = readWalletState(wallet)
   const querySince = computeQuerySince(walletState.cursor, walletState.floor)
   const { events } = await api.alertEvents(session.token, querySince)
 
   const floorMs = walletState.floor ? Date.parse(walletState.floor) : Number.NaN
   const delivered = new Set(walletState.delivered)
-  const pendingMap = readPending(now)
+  const currentPending = readPending(now)
   const seenInResponse = new Set<string>()
   const fresh: AlertEvent[] = []
-  let pendingDirty = false
 
   for (const event of sortEventsAsc(events)) {
     if (event.wallet && event.wallet !== wallet) continue
@@ -503,45 +640,53 @@ async function collect(evaluate: boolean): Promise<AlertEvent[]> {
     seenInResponse.add(event.id)
 
     const key = pendingKey(wallet, event.id)
-    if (!delivered.has(event.id) && !(key in pendingMap)) {
+    if (!delivered.has(event.id) && !(key in currentPending)) {
       fresh.push(event)
-      pendingMap[key] = { wallet, event, queuedAt: now }
-      pendingDirty = true
     }
   }
 
   // Persist newly queued events to disk BEFORE advancing the wallet cursor so nothing is lost on crash or transient failure.
-  let pendingPersisted = true
-  if (pendingDirty) {
-    pendingPersisted = writePending(pendingMap)
-    pendingDirty = false
-  }
+  const pendingPersisted = upsertPendingRecords(wallet, fresh, now)
 
   let nextCursor = walletState.cursor
   if (pendingPersisted && fresh.length > 0) {
     for (const event of fresh) nextCursor = maxIso(nextCursor, event.at)
   }
 
+  // Re-read fresh pending queue synchronously so concurrent polls for other wallets are never clobbered.
+  const latestPending = readPending(now)
   const walletPending = sortEventsAsc(
-    Object.values(pendingMap)
+    Object.values(latestPending)
       .filter((rec) => rec.wallet === wallet || (!rec.wallet && (!rec.event.wallet || rec.event.wallet === wallet)))
-      .map((rec) => rec.event),
+      .map((rec) => rec.event)
+      .filter((event) => !delivered.has(event.id)),
   )
 
+  const completedIds = new Set<string>(osDelivered)
+
   const persistWalletProgress = () => {
-    if (pendingDirty) {
-      if (!writePending(pendingMap)) return
-      pendingDirty = false
+    const latestState = readWalletState(wallet)
+    const mergedDelivered = [...new Set([...latestState.delivered, ...delivered, ...completedIds])]
+    const mergedCursor = maxIso(latestState.cursor, nextCursor)
+    const needsWrite =
+      dirtyWalletStates.has(wallet) ||
+      mergedCursor !== latestState.cursor ||
+      mergedDelivered.length !== latestState.delivered.length ||
+      osDelivered.length > 0
+    if (needsWrite) {
+      writeWalletState(wallet, {
+        cursor: mergedCursor,
+        floor: latestState.floor ?? walletState.floor,
+        delivered: mergedDelivered,
+      })
     }
-    writeWalletState(wallet, {
-      cursor: nextCursor,
-      floor: walletState.floor,
-      delivered: [...delivered],
-    })
+    if (completedIds.size > 0) {
+      removePendingRecords(wallet, completedIds, now)
+    }
   }
 
   if (walletPending.length === 0) {
-    if (nextCursor !== walletState.cursor) persistWalletProgress()
+    persistWalletProgress()
     return fresh
   }
 
@@ -550,10 +695,10 @@ async function collect(evaluate: boolean): Promise<AlertEvent[]> {
     // Notifications are explicitly turned off in Android settings: drop pending notifications cleanly
     // instead of retrying forever; events remain visible in the Watchdogs tab.
     for (const event of walletPending) {
-      delete pendingMap[pendingKey(wallet, event.id)]
       delivered.add(event.id)
-      pendingDirty = true
+      completedIds.add(event.id)
     }
+    rememberDeliveredInMemory(wallet, completedIds)
     persistWalletProgress()
     return fresh
   }
@@ -568,24 +713,26 @@ async function collect(evaluate: boolean): Promise<AlertEvent[]> {
   const audible: AlertEvent[] = []
   for (const event of walletPending) {
     if (!event.test && mutedUntil(event.mint, now) !== null) {
-      delete pendingMap[pendingKey(wallet, event.id)]
       delivered.add(event.id)
-      pendingDirty = true
+      completedIds.add(event.id)
     } else {
       audible.push(event)
     }
   }
+  if (completedIds.size > 0) rememberDeliveredInMemory(wallet, completedIds)
 
-  for (const planned of planNotificationBatch(audible)) {
+  for (const planned of planNotificationBatch(audible, wallet)) {
     try {
       await schedulePlanned(planned)
+      // Record in memory immediately after OS accepts the notification so a transient disk write error
+      // never causes the next poll to schedule a duplicate.
+      rememberDeliveredInMemory(wallet, planned.eventIds)
       for (const id of planned.eventIds) {
-        delete pendingMap[pendingKey(wallet, id)]
         delivered.add(id)
-        pendingDirty = true
+        completedIds.add(id)
       }
     } catch {
-      // Transient scheduling error: leave planned.eventIds in pendingMap so subsequent polls retry them.
+      // Transient scheduling error: leave planned.eventIds in pending so subsequent polls retry them.
     }
   }
 
@@ -593,9 +740,17 @@ async function collect(evaluate: boolean): Promise<AlertEvent[]> {
   return fresh
 }
 
-/** Collects new watchdog events and raises a notification for each. Safe to call often. */
-export function pollAlerts(options: { evaluate?: boolean } = {}): Promise<AlertEvent[]> {
-  polling ??= collect(options.evaluate ?? true)
+/**
+ * Collects new watchdog events for the active wallet and raises a local notification for each.
+ * Isolated per wallet so switching wallets while a previous wallet's poll is in flight starts
+ * an independent poll immediately instead of sharing the old wallet's request.
+ */
+export function pollAlerts(options: { evaluate?: boolean; wallet?: string } = {}): Promise<AlertEvent[]> {
+  const wallet = options.wallet ?? $alertWallet.get()
+  if (!wallet) return Promise.resolve([])
+  const existing = pollingByWallet.get(wallet)
+  if (existing) return existing
+  const task = collect(wallet, options.evaluate ?? true)
     .then(async (events) => {
       // The home-screen widget shows the watchdogs and the last alert: refresh it after every poll, from the
       // foreground loop and the background task alike. It never fails a poll.
@@ -603,9 +758,10 @@ export function pollAlerts(options: { evaluate?: boolean } = {}): Promise<AlertE
       return events
     })
     .finally(() => {
-      polling = null
+      if (pollingByWallet.get(wallet) === task) pollingByWallet.delete(wallet)
     })
-  return polling
+  pollingByWallet.set(wallet, task)
+  return task
 }
 
 /**

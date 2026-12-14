@@ -56,20 +56,46 @@ function isWalletError(error: unknown): boolean {
   return field(error, 'name').startsWith('SolanaMobileWalletAdapter') || seekerCode(error) !== null
 }
 
-/** True when the user backed out of a wallet prompt — not an error worth shouting about. */
-export function isUserCancel(error: unknown): boolean {
+/**
+ * True when the wallet itself answered that the user declined or rejected the prompt (authorization or signing).
+ * Distinct from backing out of the wallet/chooser without an answer (`isSystemCancel`) and from transport failures
+ * (`isWalletCommunicationError`).
+ */
+export function isWalletDeclined(error: unknown): boolean {
+  const code = walletCode(error)
+  const seeker = seekerCode(error)
+  const message = field(error, 'message')
+  return (
+    code === MWA.AUTHORIZATION_FAILED ||
+    code === MWA.NOT_SIGNED ||
+    seeker === 'authorization-declined' ||
+    seeker === 'request-declined' ||
+    /request declined|user declined|user rejected|authori[sz](e|ation) (request )?(declined|denied|rejected)/i.test(
+      message,
+    )
+  )
+}
+
+/**
+ * True when the user backed out of the wallet or dismissed the system chooser before the wallet returned a protocol
+ * answer. Distinct from an explicit wallet decline (`isWalletDeclined`).
+ */
+export function isSystemCancel(error: unknown): boolean {
+  if (isWalletDeclined(error) || walletCode(error) !== null) return false
   const code = field(error, 'code')
   const message = field(error, 'message')
   const seeker = seekerCode(error)
   return (
     seeker === 'cancelled' ||
-    seeker === 'authorization-declined' ||
-    seeker === 'request-declined' ||
     code === 'ERROR_ASSOCIATION_CANCELLED' ||
-    walletCode(error) === MWA.NOT_SIGNED ||
-    /CancellationException|cancell?ed by user|request declined|user declined|user rejected/i.test(message) ||
+    /CancellationException|cancell?ed by user/i.test(message) ||
     /cancell?ed by user/i.test(code)
   )
+}
+
+/** True when the user declined in the wallet or cancelled out of a wallet prompt — not an unexpected error. */
+export function isUserCancel(error: unknown): boolean {
+  return isWalletDeclined(error) || isSystemCancel(error)
 }
 
 /**
@@ -77,12 +103,7 @@ export function isUserCancel(error: unknown): boolean {
  * kind can hide an approval: a wallet that answered at all found MintLens awake to read the answer.
  */
 export function isCancelWithoutAnswer(error: unknown): boolean {
-  if (!isUserCancel(error) || walletCode(error) !== null) return false
-  // Seeker Connect says which: "declined" came from the wallet, "cancelled" from leaving it.
-  const seeker = seekerCode(error)
-  if (seeker !== null) return seeker === 'cancelled'
-  // "Declined" and "rejected" are words a wallet sends back, so it did reach MintLens.
-  return !/request declined|user declined|user rejected/i.test(field(error, 'message'))
+  return isSystemCancel(error)
 }
 
 /**
@@ -160,14 +181,33 @@ export function isMethodUnsupported(error: unknown): boolean {
   )
 }
 
-/** The wallet turned the authorization down without the user cancelling it. */
+/** The wallet rejected authorization due to origin attestation or an invalid stored token (not a plain user decline). */
 export function isWalletAuthFailed(error: unknown): boolean {
   const code = walletCode(error)
   return (
-    code === MWA.AUTHORIZATION_FAILED ||
     code === MWA.ATTEST_ORIGIN_ANDROID ||
-    /authori[sz](e|ation) (request )?(failed|denied|rejected)|auth_token not valid/i.test(field(error, 'message'))
+    /authori[sz](e|ation) (request )?failed|auth_token not valid/i.test(field(error, 'message'))
   )
+}
+
+/** True when the wallet transport failed (timeout, dropped session, or OS freeze while the wallet was open). */
+export function isWalletCommunicationError(error: unknown): boolean {
+  return error instanceof WalletPausedError || isWalletTimeout(error) || isWalletSessionClosed(error)
+}
+
+export type WalletErrorKind =
+  'declined' | 'cancelled' | 'communication' | 'missing' | 'network' | 'auth_failed' | 'unsupported' | 'other'
+
+/** Classifies a wallet error into explicit user-decline, system-cancel, communication, or protocol categories. */
+export function classifyWalletError(error: unknown): WalletErrorKind {
+  if (isWalletMissing(error)) return 'missing'
+  if (isWalletCommunicationError(error)) return 'communication'
+  if (isWalletDeclined(error)) return 'declined'
+  if (isSystemCancel(error)) return 'cancelled'
+  if (isNetworkUnsupported(error)) return 'network'
+  if (isWalletAuthFailed(error)) return 'auth_failed'
+  if (isMethodUnsupported(error) || isSignInUnsupported(error)) return 'unsupported'
+  return 'other'
 }
 
 /**
@@ -178,11 +218,10 @@ export function isWalletAuthFailed(error: unknown): boolean {
  */
 export function isWalletStop(error: unknown): boolean {
   return (
-    error instanceof WalletPausedError ||
-    isUserCancel(error) ||
+    isWalletCommunicationError(error) ||
+    isWalletDeclined(error) ||
+    isSystemCancel(error) ||
     isWalletMissing(error) ||
-    isWalletTimeout(error) ||
-    isWalletSessionClosed(error) ||
     isWalletAuthFailed(error)
   )
 }
@@ -399,20 +438,31 @@ function describeWalletError(error: unknown): Problem | null {
       retryable: true,
     }
   }
-  if (isUserCancel(error)) {
-    return { title: 'Cancelled', message: 'The wallet request was dismissed.', retryable: true }
+  if (isWalletDeclined(error)) {
+    return {
+      title: 'Declined in wallet',
+      message: 'The request was declined in your wallet. Nothing was connected or signed.',
+      retryable: true,
+    }
+  }
+  if (isSystemCancel(error)) {
+    return {
+      title: 'Cancelled',
+      message: 'Returned before the wallet answered. Nothing was connected or signed.',
+      retryable: true,
+    }
   }
   if (isWalletTimeout(error)) {
     return {
       title: 'Wallet did not respond',
-      message: 'Your wallet did not respond in time. Open it again and confirm the request.',
+      message: 'Communication with your wallet timed out. Open it again and confirm the request.',
       retryable: true,
     }
   }
   if (isWalletSessionClosed(error)) {
     return {
-      title: 'Wallet disconnected',
-      message: 'The wallet closed the connection before it answered. Open it again and confirm the request.',
+      title: 'Wallet connection interrupted',
+      message: 'The connection to your wallet closed before it answered. Open it again and confirm the request.',
       retryable: true,
     }
   }
@@ -426,8 +476,8 @@ function describeWalletError(error: unknown): Problem | null {
   }
   if (isWalletAuthFailed(error)) {
     return {
-      title: 'Wallet did not approve',
-      message: 'The wallet did not authorize MintLens. Open your wallet, approve the connection, and try again.',
+      title: 'Wallet authorization failed',
+      message: 'The wallet rejected app authorization. Open your wallet, verify the app identity, and try again.',
       retryable: true,
     }
   }

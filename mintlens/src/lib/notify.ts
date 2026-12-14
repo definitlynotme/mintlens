@@ -1,7 +1,7 @@
 import * as Linking from 'expo-linking'
 import { useToast } from 'heroui-native/toast'
 
-import { describeError, isUserCancel } from '@/lib/errors'
+import { describeError, isSystemCancel, isWalletDeclined } from '@/lib/errors'
 import { haptic } from '@/lib/haptics'
 
 /** The action that goes with a {@link Problem} whose `batterySettings` is set. */
@@ -33,10 +33,20 @@ export function useNotify() {
     toast.show({ label, description, variant: 'warning', placement: 'top', duration: 5000 })
   }
 
-  /** Shows a failure. Wallet prompts the user dismissed are reported quietly. */
+  /** Shows a failure. Wallet declines and system cancellations are reported clearly and distinctly. */
   function failure(error: unknown, fallbackTitle?: string) {
     const problem = describeError(error)
-    if (isUserCancel(error)) {
+    if (isWalletDeclined(error)) {
+      toast.show({
+        label: problem.title,
+        description: problem.message,
+        variant: 'warning',
+        placement: 'top',
+        duration: 3500,
+      })
+      return
+    }
+    if (isSystemCancel(error)) {
       toast.show({
         label: problem.title,
         description: problem.message,

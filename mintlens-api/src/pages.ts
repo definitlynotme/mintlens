@@ -280,13 +280,15 @@ const OUTCOME_TEXT: Record<OutcomeClass, string> = { pending: 'pending', collaps
 
 function benchmarkRow(label: string, h: BenchmarkHorizonComparison): string {
   if (h.measured === 0) {
-    return `<tr><td>${escapeHtml(label)}</td><td>${h.horizonHours} h</td><td colspan="6"><span class="muted">awaiting outcomes</span></td></tr>`
+    const due = h.earliestDueAt ? ` · earliest due ${escapeHtml(utc(h.earliestDueAt))}` : ''
+    return `<tr><td>${escapeHtml(label)}</td><td>${h.horizonHours} h</td><td colspan="5"><span class="muted">awaiting outcomes (sampled ${h.sampled}, pending ${h.pending}${h.unknown ? `, unknown ${h.unknown}` : ''}${due})</span></td></tr>`
   }
-  const xrayCell = `<strong>${h.xray.eventsCaught}/${h.xray.flagged}</strong><br><span class="muted">AUC ${h.xray.auc ?? '—'} · missed Caution ${h.xray.missedInCaution.collapsed}/${h.xray.missedInCaution.measured}</span>`
+  const denomNote = h.pending || h.unknown ? `<br><span class="muted">sampled ${h.sampled}${h.pending ? ` · pending ${h.pending}` : ''}${h.unknown ? ` · unknown ${h.unknown}` : ''}</span>` : ''
+  const xrayCell = `<strong>${h.xray.eventsCaught}/${h.xray.flagged}</strong><br><span class="muted">AUC ${h.xray.auc ?? '—'} · missed Caution ${h.xray.missedInCaution.collapsed}/${h.xray.missedInCaution.measured}, Low ${h.xray.missedInLowRisk.collapsed}/${h.xray.missedInLowRisk.measured}</span>`
   const ageCell = `<strong>${h.poolAgeEqualBudget.eventsCaught}/${h.poolAgeEqualBudget.flagged}</strong><br><span class="muted">AUC ${h.poolAgeEqualBudget.auc ?? '—'} · ΔAUC ${h.poolAgeEqualBudget.aucDelta !== null ? `${h.poolAgeEqualBudget.aucDelta >= 0 ? '+' : ''}${h.poolAgeEqualBudget.aucDelta}` : '—'}</span>`
   const uniqueCell = `X-Ray only: ${h.poolAgeEqualBudget.xrayOnlyEvents}<br><span class="muted">Age only: ${h.poolAgeEqualBudget.ageOnlyEvents}</span>`
   const quickCell = `${h.quickCheckTradeoff.quickEventsCaught}/${h.quickCheckTradeoff.quickFlagged}<br><span class="muted">+${h.quickCheckTradeoff.xrayAddedTotal} flags (${h.quickCheckTradeoff.xrayAddedEvents} events, ${h.quickCheckTradeoff.xrayAddedNonEvents} non-events)</span>`
-  return `<tr><td>${escapeHtml(label)}</td><td>${h.horizonHours} h</td><td>${h.events}/${h.measured}</td><td>${xrayCell}</td><td>${ageCell}</td><td>${uniqueCell}</td><td>${quickCell}</td></tr>`
+  return `<tr><td>${escapeHtml(label)}</td><td>${h.horizonHours} h</td><td>${h.events}/${h.measured}${denomNote}</td><td>${xrayCell}</td><td>${ageCell}</td><td>${uniqueCell}</td><td>${quickCell}</td></tr>`
 }
 
 function benchmarkPeriodTable(period: BenchmarkPeriodReport): string {
@@ -305,14 +307,18 @@ function benchmarkSection(benchmark: BenchmarkReport | null): string {
     : ''
   const tables =
     benchmark && benchmark.coverage.complete && benchmark.combined.totalSamples > 0
-      ? `${benchmarkPeriodTable(benchmark.prospective)}\n${benchmarkPeriodTable(benchmark.exploratory)}`
-      : `<p class="muted">Live equal-budget pool-age comparison (Exploratory vs Prospective Holdout) is served at <a href="/v1/track-record/benchmark"><code>/v1/track-record/benchmark</code></a> and independently reproducible via <code>mintlens-api/scripts/verify-benchmark.mjs</code>.</p>`
+      ? `${benchmarkPeriodTable(benchmark.prospective)}\n${benchmarkPeriodTable(benchmark.postRelease)}\n${benchmarkPeriodTable(benchmark.exploratory)}`
+      : `<p class="muted">Live equal-budget pool-age comparison (Exploratory, Prospective Holdout, and Post-Release Holdout) is served at <a href="/v1/track-record/benchmark"><code>/v1/track-record/benchmark</code></a> and independently reproducible via <code>mintlens-api/scripts/verify-benchmark.mjs</code>.</p>`
+  const scopeNote = benchmark
+    ? `<p class="muted">${escapeHtml(benchmark.commitmentScopeNote)}</p>`
+    : `<p class="muted">Method v1 devnet commitments seal first-sight COMMIT_FIELDS only; pool age (<code>radar.ageHours</code>) and the <code>benchmark-v1</code> protocol hash are published separately so frozen Method v1 commitments remain untouched.</p>`
   const cases = BENCHMARK_CASE_STUDIES.map(
     (c) =>
       `<li><strong>${escapeHtml(c.label)} — ${escapeHtml(c.symbol)} (<code>${escapeHtml(shortAddress(c.mint))}</code>, batch <code>${escapeHtml(c.hour)}</code>):</strong> ${escapeHtml(c.summary)} <em>Limitation:</em> ${escapeHtml(c.limitation)} (<a href="/v1/track-record/samples?day=${escapeHtml(c.day)}">raw JSON</a>)</li>`,
   ).join('\n')
   return `<h2>Pre-registered pool-age benchmark &amp; concrete limitations (${escapeHtml(proto.version)})</h2>
-<p>On mixed old and new $5K+ pools, simple pool age already separates many collapses. To test whether X-Ray adds ranking power inside newly launched pools without post-hoc cherry-picking, <code>${escapeHtml(proto.version)}</code> freezes two fixed cohorts (<code>$5K+ all ages</code> and <code>$5K+ &amp; age &lt; 24 h</code>), equal-budget pool-age comparison, and both 24 h and 72 h horizons at <strong>${escapeHtml(utc(proto.frozenAt))}</strong> (${hashNote}<a href="/v1/track-record/benchmark/protocol">frozen protocol JSON</a> · <a href="/v1/track-record/benchmark">live benchmark JSON</a>). Samples before that cutoff are Exploratory; samples at or after it are strictly Prospective Holdout. Method v1 commitments on devnet are untouched.</p>
+<p>On mixed old and new $5K+ pools, simple pool age already separates many collapses. To test whether X-Ray adds ranking power inside newly launched pools without post-hoc cherry-picking, <code>${escapeHtml(proto.version)}</code> freezes two fixed cohorts (<code>$5K+ all ages</code> and <code>$5K+ &amp; age &lt; 24 h</code>), equal-budget pool-age comparison, and both 24 h and 72 h horizons at <strong>${escapeHtml(utc(proto.frozenAt))}</strong> (${hashNote}<a href="/v1/track-record/benchmark/protocol">frozen protocol JSON</a> · <a href="/v1/track-record/benchmark">live benchmark JSON</a>). Samples before that cutoff are Exploratory; samples at or after it are Prospective Holdout, with the strictly post-public-release subset reported alongside.</p>
+${scopeNote}
 ${tables}
 <h3>Concrete error examples from the committed archive</h3>
 <ul>${cases}</ul>`
@@ -332,7 +338,7 @@ export function trackRecordPage(report: TrackReport, benchmark: BenchmarkReport 
     )
     .join('\n')
   const days = report.data.days.length
-    ? `<ul>${report.data.days.map((d) => `<li>${escapeHtml(d.day)}: ${d.samples} tokens · <a href="${escapeHtml(d.json)}">JSON</a> · <a href="${escapeHtml(d.csv)}">CSV</a></li>`).join('')}</ul>`
+    ? `<ul>${report.data.days.map((d) => `<li>${escapeHtml(d.day)}: ${d.samples} tokens${d.updatedAt ? ` (updated ${escapeHtml(utc(d.updatedAt))})` : ''} · <a href="${escapeHtml(d.json)}">JSON</a> · <a href="${escapeHtml(d.csv)}">CSV</a></li>`).join('')}</ul>`
     : '<p class="muted">No data yet.</p>'
   const bands = report.byLiquidity
     .filter((band) => band.key !== 'unknown' || band.all.n > 0)
@@ -344,7 +350,7 @@ export function trackRecordPage(report: TrackReport, benchmark: BenchmarkReport 
     'Track record',
     `<style>.scroll { overflow-x: auto; } .scroll table { min-width: 640px; } .scroll table.wide { min-width: 880px; } code.hash { word-break: break-all; } .lead { color: #e6edf7; } h3 { font-size: 16px; margin: 22px 0 4px; color: #e6edf7; } tr.base td { border-top: 2px solid #2a3a55; color: #e6edf7; }</style>
 <h1>Track record</h1>
-<p class="muted">Collecting since ${escapeHtml(since)} · updated ${escapeHtml(report.generatedAt.slice(0, 16).replace('T', ' '))} UTC · method ${escapeHtml(report.method.version)}</p>
+<p class="muted">Collecting since ${escapeHtml(since)} · observed through ${escapeHtml(report.snapshot.observedUntil ? utc(report.snapshot.observedUntil) : utc(report.generatedAt))} · snapshot <code>${escapeHtml(report.snapshot.snapshotId)}</code> · method ${escapeHtml(report.method.version)}</p>
 <p>Does a MintLens verdict tell you which Solana tokens are about to collapse? This page checks in public. The MintLens API picks tokens as they first appear on the Radar, scores each one with the same X-Ray the app uses, and looks again 24 and 72 hours later. Every picked token is counted, including those without a verdict; nothing is removed afterwards.${report.commitments.enabled ? " Each hour's verdicts are committed on Solana devnet before any outcome is read." : ''}</p>
 ${report.headline ? `<p class="lead"><strong>${escapeHtml(report.headline)}</strong></p>` : '<p class="lead">No outcomes yet. The first 24-hour results arrive about a day after collection started, the 72-hour ones three days after.</p>'}
 ${integrity}

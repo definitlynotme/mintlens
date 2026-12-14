@@ -904,11 +904,19 @@ export interface TrackCardRule {
   recall?: TrackProportion
 }
 
+/** Snapshot identity shared across /track-record, /track-record/card, /benchmark, and /samples exports. */
+export interface TrackSnapshotMeta {
+  snapshotId: string
+  observedUntil: string | null
+  dayUpdatedAt: Record<string, string | null>
+}
+
 /** The track record in a few kilobytes, for the app's card: counts, the verdicts' collapse rates, the baselines, the commitments. */
 export interface TrackCard {
   v: 1
   generatedAt: string
   collectionStartedAt: string | null
+  snapshot?: TrackSnapshotMeta
   method: { version: string; frozenAt: string; sha256: string | null; status: TrackCommitStatus; explorerUrl: string | null; outcomesAtFreeze: number | null; canonical: string }
   counts: {
     sampled: number

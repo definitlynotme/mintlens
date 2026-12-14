@@ -1,8 +1,14 @@
-import { ATTRIBUTION, type Attribution, type QuickRiskLevel, type RiskVerdict } from './contract.ts'
+import { ATTRIBUTION, type Attribution, type QuickRiskLevel, type RiskVerdict, type TrackSnapshotMeta } from './contract.ts'
 import { memo, type Ctx } from './ctx.ts'
 import { getStore } from './store.ts'
 import { trackSamplesIndex, trackSamplesJson, type ExportedSample, type Horizon, type OutcomeClass } from './trackrecord.ts'
 import { round } from './util.ts'
+
+/** Pinned SHA-256 of canonical `BENCHMARK_PROTOCOL` (`benchmark-v1`). Never changes without a new protocol version. */
+export const BENCHMARK_V1_PROTOCOL_SHA256 = '7d6130221bce7aafaf14cc82b638b0ac3c793225b81e2c60f269c0b21d629061'
+/** Public GitHub Release v1.1.1 publication timestamp (UTC) for strictly post-release holdout sub-reporting. */
+export const BENCHMARK_V1_PUBLIC_RELEASE_TAG = 'v1.1.1'
+export const BENCHMARK_V1_PUBLIC_RELEASE_AT = '2026-12-14T05:24:42Z'
 
 /**
  * Pre-registered prospective evaluation protocol (`benchmark-v1`).
@@ -152,7 +158,12 @@ export interface BenchmarkRate {
 
 export interface BenchmarkHorizonComparison {
   horizonHours: Horizon
+  status: 'awaiting_outcomes' | 'measured'
+  sampled: number
   measured: number
+  pending: number
+  unknown: number
+  earliestDueAt: string | null
   events: number
   baseRatePct: number | null
   budget: number
@@ -203,7 +214,7 @@ export interface BenchmarkCohortComparison {
 }
 
 export interface BenchmarkPeriodReport {
-  key: 'exploratory' | 'prospective' | 'combined'
+  key: 'exploratory' | 'prospective' | 'postRelease' | 'combined'
   label: string
   totalSamples: number
   cohorts: BenchmarkCohortComparison[]
@@ -213,7 +224,9 @@ export interface BenchmarkReport {
   service: 'mintlens-api'
   generatedAt: string
   collectionStartedAt: string | null
+  snapshot: TrackSnapshotMeta | null
   protocol: typeof BENCHMARK_PROTOCOL & { sha256: string; canonical: string }
+  commitmentScopeNote: string
   coverage: {
     totalDays: number
     includedDays: number
@@ -222,6 +235,7 @@ export interface BenchmarkReport {
   }
   exploratory: BenchmarkPeriodReport
   prospective: BenchmarkPeriodReport
+  postRelease: BenchmarkPeriodReport & { releaseTag: string; releasedAt: string }
   combined: BenchmarkPeriodReport
   caseStudies: readonly BenchmarkCaseStudy[]
   attribution: Attribution
@@ -232,13 +246,19 @@ interface StoredDayBenchmark {
   day: string
   count: number
   cachedAt?: number
+  dayUpdatedAt?: string | null
   samples: BenchmarkSample[]
 }
 
 const DAY_CACHE_PREFIX = 'track:bm:v1:'
 const MINUTE = 60_000
-const LIVE_DAY_TTL_MS = 10 * MINUTE
-const MAX_WARM_HOURS_PER_REQUEST = 26
+const HOUR = 3_600_000
+const MAX_WARM_HOURS_PER_REQUEST = 40
+
+function isoMs(value: string): number {
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : Number.NaN
+}
 
 function toHex(bytes: Uint8Array): string {
   let out = ''
@@ -316,6 +336,16 @@ function evaluateHorizon(cohortSamples: BenchmarkSample[], horizonHours: Horizon
     const o = outcomeOf(s)
     return o === 'collapsed' || o === 'survived'
   })
+  const pendingSamples = cohortSamples.filter((s) => outcomeOf(s) === 'pending')
+  const unknown = cohortSamples.filter((s) => outcomeOf(s) === 'unknown').length
+  let earliestPendingMs = Number.POSITIVE_INFINITY
+  for (const s of pendingSamples) {
+    const ms = isoMs(s.t0)
+    if (Number.isFinite(ms) && ms < earliestPendingMs) earliestPendingMs = ms
+  }
+  const earliestDueAt = Number.isFinite(earliestPendingMs)
+    ? new Date(earliestPendingMs + horizonHours * HOUR).toISOString()
+    : null
   const isEvent = (s: BenchmarkSample) => outcomeOf(s) === 'collapsed'
   const events = measured.filter(isEvent).length
 
@@ -374,7 +404,12 @@ function evaluateHorizon(cohortSamples: BenchmarkSample[], horizonHours: Horizon
 
   return {
     horizonHours,
+    status: measured.length > 0 ? 'measured' : 'awaiting_outcomes',
+    sampled: cohortSamples.length,
     measured: measured.length,
+    pending: pendingSamples.length,
+    unknown,
+    earliestDueAt,
     events,
     baseRatePct: measured.length > 0 ? round((events / measured.length) * 100, 1) : null,
     budget,
@@ -447,7 +482,7 @@ function buildPeriod(
   }
 }
 
-/** Pure synchronous computation of the full Exploratory / Prospective / Combined benchmark report. */
+/** Pure synchronous computation of the full Exploratory / Prospective / Post-Release / Combined benchmark report. */
 export function evaluateBenchmarkSamples(
   samples: BenchmarkSample[],
   options: {
@@ -456,22 +491,32 @@ export function evaluateBenchmarkSamples(
     includedDays?: number
     pendingCacheDays?: string[]
     protocolSha256: string
+    snapshot?: TrackSnapshotMeta | null
     totalDays?: number
   },
 ): BenchmarkReport {
   const cutoff = BENCHMARK_PROTOCOL.frozenAt
-  const exploratory = samples.filter((s) => s.t0 < cutoff)
-  const prospective = samples.filter((s) => s.t0 >= cutoff)
+  const cutoffMs = Date.parse(cutoff)
+  const releaseCutoff = BENCHMARK_V1_PUBLIC_RELEASE_AT
+  const releaseCutoffMs = Date.parse(releaseCutoff)
+  // Compare epoch milliseconds (not lexicographical ISO strings) so sub-second timestamps at the cutoff
+  // boundary (e.g. 05:00:00.000Z–.999Z) classify accurately into Prospective Holdout.
+  const exploratory = samples.filter((s) => isoMs(s.t0) < cutoffMs)
+  const prospective = samples.filter((s) => isoMs(s.t0) >= cutoffMs)
+  const postRelease = samples.filter((s) => isoMs(s.t0) >= releaseCutoffMs)
   const pendingCacheDays = options.pendingCacheDays ?? []
   return {
     service: 'mintlens-api',
     generatedAt: options.generatedAt ?? new Date().toISOString(),
     collectionStartedAt: options.collectionStartedAt ?? null,
+    snapshot: options.snapshot ?? null,
     protocol: {
       ...BENCHMARK_PROTOCOL,
       sha256: options.protocolSha256,
       canonical: '/v1/track-record/benchmark/protocol',
     },
+    commitmentScopeNote:
+      'Method v1 devnet commitments seal first-sight COMMIT_FIELDS only. Pool age (radar.ageHours) and the benchmark-v1 protocol hash are published separately in raw exports and /v1/track-record/benchmark/protocol, leaving frozen Method v1 commitments bit-for-bit untouched.',
     coverage: {
       totalDays: options.totalDays ?? 0,
       includedDays: options.includedDays ?? 0,
@@ -480,6 +525,15 @@ export function evaluateBenchmarkSamples(
     },
     exploratory: buildPeriod('exploratory', `Exploratory window (t0 < ${cutoff.slice(0, 16).replace('T', ' ')} UTC)`, exploratory),
     prospective: buildPeriod('prospective', `Prospective holdout (t0 >= ${cutoff.slice(0, 16).replace('T', ' ')} UTC)`, prospective),
+    postRelease: {
+      ...buildPeriod(
+        'postRelease',
+        `Post-release holdout (${BENCHMARK_V1_PUBLIC_RELEASE_TAG} published, t0 >= ${releaseCutoff.slice(0, 19).replace('T', ' ')} UTC)`,
+        postRelease,
+      ),
+      releaseTag: BENCHMARK_V1_PUBLIC_RELEASE_TAG,
+      releasedAt: releaseCutoff,
+    },
     combined: buildPeriod('combined', 'Combined (all measured samples)', samples),
     caseStudies: BENCHMARK_CASE_STUDIES,
     attribution: ATTRIBUTION,
@@ -504,16 +558,17 @@ function dayAllMeasured(samples: BenchmarkSample[]): boolean {
 }
 
 /**
- * Reads compact per-day benchmark projections from KV (1 read per cached day) and warms at most
- * one uncached/stale day per request so total KV subrequests stay well inside Cloudflare Workers' limit.
+ * Reads compact per-day benchmark projections from KV (1 read per cached day) and warms stale/uncached days
+ * keyed to the current snapshot's `dayUpdatedAt` so `/v1/track-record`, `/v1/track-record/benchmark`, and
+ * `/v1/track-record/samples` stay aligned on the exact same observation snapshot.
  */
 export async function buildBenchmarkReport(ctx: Ctx, options: { maxWarmDays?: number } = {}): Promise<BenchmarkReport> {
-  const maxWarmDays = options.maxWarmDays ?? 2
+  const maxWarmDays = options.maxWarmDays ?? 4
+  const [index, protocolSha256] = await Promise.all([trackSamplesIndex(ctx), benchmarkProtocolSha256()])
   return memo(
-    `track-record:benchmark:${maxWarmDays}`,
+    `track-record:benchmark:${index.snapshot.snapshotId}:${maxWarmDays}`,
     3 * MINUTE,
     async () => {
-      const [index, protocolSha256] = await Promise.all([trackSamplesIndex(ctx), benchmarkProtocolSha256()])
       const store = getStore(ctx.env)
       const days = index.days.map((d) => d.day).sort()
       const cachedRaw = await Promise.all(days.map((day) => store.get(`${DAY_CACHE_PREFIX}${day}`).catch(() => null)))
@@ -525,14 +580,15 @@ export async function buildBenchmarkReport(ctx: Ctx, options: { maxWarmDays?: nu
       for (let i = 0; i < days.length; i++) {
         const day = days[i]
         const expectedCount = index.days.find((d) => d.day === day)?.samples ?? 0
+        const expectedDayUpdatedAt = index.snapshot.dayUpdatedAt[day] ?? null
         const cached = parseCachedDay(cachedRaw[i])
         const finalized = cached !== null && cached.count === expectedCount && dayAllMeasured(cached.samples)
-        const recentlyCached =
+        const matchesSnapshot =
           cached !== null &&
           cached.count === expectedCount &&
-          typeof cached.cachedAt === 'number' &&
-          Date.now() - cached.cachedAt < LIVE_DAY_TTL_MS
-        if (finalized || recentlyCached) {
+          expectedDayUpdatedAt !== null &&
+          cached.dayUpdatedAt === expectedDayUpdatedAt
+        if (finalized || matchesSnapshot) {
           samples.push(...cached.samples)
           continue
         }
@@ -546,7 +602,14 @@ export async function buildBenchmarkReport(ctx: Ctx, options: { maxWarmDays?: nu
             warmedDays++
             warmedHours += Math.min(24, Math.max(1, new Set(dayJson.samples.map((s) => s.hour)).size))
             if (dayJson.unreadableHours.length === 0) {
-              const payload: StoredDayBenchmark = { v: 1, day, count: compact.length, cachedAt: Date.now(), samples: compact }
+              const payload: StoredDayBenchmark = {
+                v: 1,
+                day,
+                count: compact.length,
+                cachedAt: Date.now(),
+                dayUpdatedAt: expectedDayUpdatedAt,
+                samples: compact,
+              }
               await store.put(`${DAY_CACHE_PREFIX}${day}`, JSON.stringify(payload)).catch(() => undefined)
             }
             continue
@@ -565,6 +628,7 @@ export async function buildBenchmarkReport(ctx: Ctx, options: { maxWarmDays?: nu
 
       return evaluateBenchmarkSamples(samples, {
         collectionStartedAt: index.collectionStartedAt,
+        snapshot: index.snapshot,
         totalDays: days.length,
         includedDays: days.length - pendingCacheDays.length,
         pendingCacheDays,

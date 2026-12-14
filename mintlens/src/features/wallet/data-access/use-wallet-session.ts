@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
-import { getBase64Decoder, getBase64Encoder } from '@solana/kit'
-import { useMobileWallet, type SignInPayload } from '@wallet-ui/react-native-kit'
+import { getBase64Decoder, getBase64Encoder, type Transaction } from '@solana/kit'
+import { transact, useMobileWallet, type SignInPayload } from '@wallet-ui/react-native-kit'
 import { useEffect, useMemo, useRef } from 'react'
 
 import { useAppCluster } from '@/features/cluster/data-access/cluster-provider'
@@ -12,9 +12,11 @@ import {
   useSeekerConnect,
   type ConnectPath,
 } from '@/features/wallet/data-access/seeker-connect'
+import { authorizeMwaSession, authorizeMwaWithSignIn } from '@/features/wallet/util/mwa-authorize'
 import { buildSiwsMessage } from '@/features/wallet/util/siws-message'
 import { guardWallet } from '@/features/wallet/util/wallet-requests'
 import { api, ApiError } from '@/lib/api/client'
+import { DEFAULT_API_BASE } from '@/lib/config'
 import { isUserCancel, isWalletStop } from '@/lib/errors'
 import { useTicker } from '@/lib/hooks'
 import { registerWatchdogTask, startAlertCursor, unregisterWatchdogTask } from '@/lib/notifications'
@@ -87,6 +89,106 @@ function isLive(record: { expiresAt: string }, at: number): boolean {
   return Date.parse(record.expiresAt) - 60_000 > at
 }
 
+/** Best-effort warm-up for Digital Asset Links & icon so wallet verification stays inside its 1 s timeout. */
+let lastWarmAt = 0
+function warmAppIdentityOrigin(): void {
+  if (!DEFAULT_API_BASE.startsWith('https://')) return
+  const now = Date.now()
+  if (now - lastWarmAt < 60_000) return
+  lastWarmAt = now
+  void fetch(`${DEFAULT_API_BASE}/.well-known/assetlinks.json`, { method: 'GET' }).catch(() => undefined)
+}
+
+/**
+ * Wraps the wallet-ui MWA adapter so every wallet flow uses single-attempt authorization when no
+ * stored `auth_token` exists (or for SIWS), eliminating the duplicate authorization popup triggered
+ * by `@wallet-ui/react-native-kit` 4.4.1 on a single Decline tap.
+ */
+function createSinglePromptMwaWallet(kit: MobileWallet): MobileWallet {
+  const { chain, identity, store } = kit
+
+  const authorizeCurrent = (wallet: Parameters<typeof authorizeMwaSession>[0]['wallet']) =>
+    authorizeMwaSession({
+      authToken: store.$authToken.get(),
+      chain,
+      identity,
+      persist: store.persist,
+      selectedAccount: store.$selectedAccount.get(),
+      wallet,
+    })
+
+  const connect: MobileWallet['connect'] = async () => {
+    warmAppIdentityOrigin()
+    return await transact(async (wallet) => await authorizeCurrent(wallet))
+  }
+
+  const signIn: MobileWallet['signIn'] = async (signInPayload) => {
+    warmAppIdentityOrigin()
+    return await transact(
+      async (wallet) =>
+        await authorizeMwaWithSignIn({
+          authToken: store.$authToken.get(),
+          chain,
+          identity,
+          persist: store.persist,
+          selectedAccount: store.$selectedAccount.get(),
+          signInPayload,
+          wallet,
+        }),
+    )
+  }
+
+  const signMessages = (async (message: Uint8Array | Uint8Array[]) => {
+    warmAppIdentityOrigin()
+    return await transact(async (wallet) => {
+      const account = await authorizeCurrent(wallet)
+      const payloads = Array.isArray(message) ? message : [message]
+      const signed = await wallet.signMessages({
+        addresses: payloads.map(() => account.addressBase64),
+        payloads,
+      })
+      return Array.isArray(message) ? signed : signed[0]
+    })
+  }) as MobileWallet['signMessages']
+
+  const signTransactions = (async <T extends Transaction | Transaction[]>(transaction: T) => {
+    warmAppIdentityOrigin()
+    return await transact(async (wallet) => {
+      await authorizeCurrent(wallet)
+      const isArray = Array.isArray(transaction)
+      const signed = await wallet.signTransactions({
+        transactions: (isArray ? transaction : [transaction]) as Transaction[],
+      })
+      return (isArray ? signed : signed[0]) as T
+    })
+  }) as MobileWallet['signTransactions']
+
+  const signAndSendTransactions = (async (transaction: Transaction | Transaction[], minContextSlot: bigint) => {
+    warmAppIdentityOrigin()
+    return await transact(async (wallet) => {
+      await authorizeCurrent(wallet)
+      const isArray = Array.isArray(transaction)
+      const signatures = await wallet.signAndSendTransactions({
+        minContextSlot: Number(minContextSlot),
+        transactions: isArray ? transaction : [transaction],
+      })
+      return isArray ? signatures : signatures[0]
+    })
+  }) as MobileWallet['signAndSendTransactions']
+
+  return {
+    ...kit,
+    connect,
+    signIn,
+    signMessages,
+    signMessage: signMessages,
+    signTransactions,
+    signTransaction: signTransactions,
+    signAndSendTransactions,
+    signAndSendTransaction: signAndSendTransactions,
+  }
+}
+
 /**
  * Wallet connection + MintLens session.
  *
@@ -102,7 +204,7 @@ export function useWalletSession() {
   // certified Seeker (or with the developer switch), otherwise through Mobile Wallet Adapter.
   const seeker = useSeekerConnect(cluster.id)
   // Every wallet round trip in the app goes through these objects: MintLens is kept running while the wallet is open.
-  const mwaWallet = useMemo(() => guardWallet(kit), [kit])
+  const mwaWallet = useMemo(() => guardWallet(createSinglePromptMwaWallet(kit)), [kit])
   const seekerPathWallet = useMemo(() => guardWallet(seekerWallet(kit, seeker.accounts)), [kit, seeker.accounts])
   const wallet = seeker.active ? seekerPathWallet : mwaWallet
   const latest = useRef(wallet)

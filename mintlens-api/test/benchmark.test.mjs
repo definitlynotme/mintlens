@@ -5,11 +5,14 @@ import test from 'node:test'
 import {
   BENCHMARK_CASE_STUDIES,
   BENCHMARK_PROTOCOL,
+  BENCHMARK_V1_PROTOCOL_SHA256,
+  BENCHMARK_V1_PUBLIC_RELEASE_AT,
   benchmarkProtocolSha256,
   canonicalBenchmarkProtocol,
   evaluateBenchmarkSamples,
   lowerIsRiskierAuc,
 } from '../src/benchmark.ts'
+import { EXPECTED_PROTOCOL_SHA256 } from '../scripts/verify-benchmark.mjs'
 import { methodSha256 } from '../src/trackrecord.ts'
 import { handleRequest } from '../src/worker.ts'
 import { TEST_KEY, mockFetch, resetAll } from './helpers.mjs'
@@ -42,6 +45,8 @@ test('benchmark-v1 preserves frozen Method v1 hash and publishes a deterministic
   const expected = createHash('sha256').update(canonical, 'utf8').digest('hex')
   const actual = await benchmarkProtocolSha256()
   assert.equal(actual, expected)
+  assert.equal(actual, BENCHMARK_V1_PROTOCOL_SHA256, 'benchmark-v1 protocol SHA-256 must stay pinned')
+  assert.equal(EXPECTED_PROTOCOL_SHA256, BENCHMARK_V1_PROTOCOL_SHA256, 'verify-benchmark.mjs pins the exact frozen hash')
 
   const res = await call(DEMO, mockFetch(), 'GET', '/v1/track-record/benchmark/protocol')
   assert.equal(res.status, 200)
@@ -131,4 +136,42 @@ test('HTTP routes /v1/track-record/benchmark and /track-record render benchmark-
   assert.match(html, /benchmark-v1/)
   assert.match(html, /AU79/)
   assert.match(html, /DOG/)
+})
+
+test('benchmark-v1 compares epoch milliseconds at cutoff boundary, reports post-release subset, and shares snapshot metadata across endpoints', async () => {
+  resetAll()
+  const sha = await benchmarkProtocolSha256()
+  // Sub-second timestamps during the cutoff second (05:00:00.000Z–05:00:00.999Z) must classify as prospective (not exploratory).
+  const samples = [
+    mkSample({ mint: 'B1', t0: '2026-12-14T04:59:59.999Z', outcome24: 'pending', outcome72: 'pending' }),
+    mkSample({ mint: 'B2', t0: '2026-12-14T05:00:00.000Z', outcome24: 'pending', outcome72: 'pending' }),
+    mkSample({ mint: 'B3', t0: '2026-12-14T05:00:00.999Z', outcome24: 'pending', outcome72: 'pending' }),
+    mkSample({ mint: 'B4', t0: '2026-12-14T05:15:00.000Z', outcome24: 'pending', outcome72: 'pending' }),
+    mkSample({ mint: 'B5', t0: BENCHMARK_V1_PUBLIC_RELEASE_AT, outcome24: 'pending', outcome72: 'pending' }),
+    mkSample({ mint: 'B6', t0: '2026-12-14T05:30:00.000Z', outcome24: 'pending', outcome72: 'pending' }),
+  ]
+  const report = evaluateBenchmarkSamples(samples, { protocolSha256: sha, totalDays: 1, includedDays: 1 })
+  assert.equal(report.exploratory.totalSamples, 1, 'only 04:59:59.999Z is before 05:00:00Z')
+  assert.equal(report.prospective.totalSamples, 5, '05:00:00.000Z through 05:30:00.000Z are prospective')
+  assert.equal(report.postRelease.totalSamples, 2, 'only t0 >= v1.1.1 public release (05:24:42Z) are post-release')
+  assert.equal(report.postRelease.cohorts[0].h24.status, 'awaiting_outcomes')
+  assert.equal(report.postRelease.cohorts[0].h24.sampled, 2)
+  assert.equal(report.postRelease.cohorts[0].h24.pending, 2)
+  assert.equal(report.postRelease.cohorts[0].h24.earliestDueAt, '2026-12-15T05:24:42.000Z')
+  assert.equal(report.postRelease.cohorts[0].h72.earliestDueAt, '2026-12-17T05:24:42.000Z')
+
+  // Summary, card, samples index, and benchmark endpoints share the exact same snapshotId & observedUntil.
+  const fetchFn = mockFetch()
+  const [repRes, cardRes, idxRes, bmRes] = await Promise.all([
+    call(DEMO, fetchFn, 'GET', '/v1/track-record'),
+    call(DEMO, fetchFn, 'GET', '/v1/track-record/card'),
+    call(DEMO, fetchFn, 'GET', '/v1/track-record/samples'),
+    call(DEMO, fetchFn, 'GET', '/v1/track-record/benchmark'),
+  ])
+  const [rep, card, idx, bm] = await Promise.all([repRes.json(), cardRes.json(), idxRes.json(), bmRes.json()])
+  assert.ok(rep.snapshot.snapshotId.startsWith('snap-'))
+  assert.equal(card.snapshot.snapshotId, rep.snapshot.snapshotId)
+  assert.equal(idx.snapshot.snapshotId, rep.snapshot.snapshotId)
+  assert.equal(bm.snapshot.snapshotId, rep.snapshot.snapshotId)
+  assert.equal(bm.snapshot.observedUntil, rep.snapshot.observedUntil)
 })

@@ -18,6 +18,16 @@ import { join } from 'node:path'
 
 export const DEFAULT_API = 'https://mintlens-api.mark-wexler.workers.dev'
 export const FROZEN_AT = '2026-12-14T05:00:00Z'
+export const PUBLIC_RELEASE_TAG = 'v1.1.1'
+export const PUBLIC_RELEASE_AT = '2026-12-14T05:24:42Z'
+/** Pinned SHA-256 of canonical benchmark-v1 protocol JSON so verification never checks a response only against its own header. */
+export const EXPECTED_PROTOCOL_SHA256 = '7d6130221bce7aafaf14cc82b638b0ac3c793225b81e2c60f269c0b21d629061'
+
+const HOUR_MS = 3_600_000
+const isoMs = (value) => {
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : Number.NaN
+}
 
 const round = (n, d = 1) => {
   const m = 10 ** d
@@ -50,6 +60,14 @@ function lowerIsRiskierAuc(items) {
 function evaluateHorizon(rows, h) {
   const outKey = h === 24 ? 'outcome24' : 'outcome72'
   const measured = rows.filter((r) => r[outKey] === 'collapsed' || r[outKey] === 'survived')
+  const pendingRows = rows.filter((r) => r[outKey] === 'pending')
+  const unknown = rows.filter((r) => r[outKey] === 'unknown').length
+  let earliestPendingMs = Number.POSITIVE_INFINITY
+  for (const r of pendingRows) {
+    const ms = isoMs(r.t0)
+    if (Number.isFinite(ms) && ms < earliestPendingMs) earliestPendingMs = ms
+  }
+  const earliestDueAt = Number.isFinite(earliestPendingMs) ? new Date(earliestPendingMs + h * HOUR_MS).toISOString() : null
   const isEvent = (r) => r[outKey] === 'collapsed'
   const events = measured.filter(isEvent).length
 
@@ -97,8 +115,13 @@ function evaluateHorizon(rows, h) {
 
   return {
     h,
+    sampled: rows.length,
     measured: measured.length,
+    pending: pendingRows.length,
+    unknown,
+    earliestDueAt,
     events,
+    nonEventsTotal: measured.length - events,
     budget,
     xrayEvents,
     xrayNonEvents: budget - xrayEvents,
@@ -132,12 +155,13 @@ function printPeriod(title, rows) {
     for (const h of [24, 72]) {
       const m = evaluateHorizon(cohort, h)
       if (m.measured === 0) {
-        console.log(`  [${label} | ${h}h] awaiting outcomes (sampled=${cohort.length})`)
+        const due = m.earliestDueAt ? `, earliestDue=${m.earliestDueAt}` : ''
+        console.log(`  [${label} | ${h}h] awaiting outcomes (sampled=${m.sampled}, pending=${m.pending}, unknown=${m.unknown}${due})`)
         continue
       }
       const delta = m.aucDelta === null ? 'n/a' : `${m.aucDelta >= 0 ? '+' : ''}${m.aucDelta}`
       console.log(
-        `  [${label} | ${h}h] N=${m.measured} events=${m.events} | X-Ray ${m.xrayEvents}/${m.budget} (AUC ${m.xrayAuc}, missed Caution ${m.cautionMissed}/${m.cautionN}, Low ${m.lowMissed}/${m.lowN}) | PoolAge ${m.ageEvents}/${m.ageBudget} (AUC ${m.ageAuc}, ΔAUC ${delta}, uniq X=${m.xrayOnly} vs A=${m.ageOnly}) | Quick ${m.quickEvents}/${m.quickN} (+${m.addedN} flags: ${m.addedEvents} ev / ${m.addedNonEvents} non-ev)`,
+        `  [${label} | ${h}h] sampled=${m.sampled} measured=${m.measured} pending=${m.pending} unknown=${m.unknown} events=${m.events} nonEvents=${m.nonEventsTotal} | X-Ray ${m.xrayEvents}/${m.budget} (nonEv ${m.xrayNonEvents}, AUC ${m.xrayAuc}, missed Caution ${m.cautionMissed}/${m.cautionN}, Low ${m.lowMissed}/${m.lowN}) | PoolAge ${m.ageEvents}/${m.ageBudget} (AUC ${m.ageAuc}, ΔAUC ${delta}, uniq X=${m.xrayOnly} vs A=${m.ageOnly}) | Quick ${m.quickEvents}/${m.quickN} (+${m.addedN} flags: ${m.addedEvents} ev / ${m.addedNonEvents} non-ev)`,
       )
     }
   }
@@ -148,9 +172,11 @@ async function main() {
   const opt = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : null)
   const dir = opt('--dir')
   const api = (opt('--api') || DEFAULT_API).replace(/\/+$/, '')
+  const expectedSha256 = (opt('--expected-sha256') || EXPECTED_PROTOCOL_SHA256).toLowerCase()
 
   let samples = []
   let cutoff = FROZEN_AT
+  let releaseAt = PUBLIC_RELEASE_AT
   if (dir) {
     const files = readdirSync(dir)
       .filter((f) => /^\d{4}-\d{2}-\d{2}\.json$/.test(f))
@@ -162,27 +188,44 @@ async function main() {
     console.log(`Loaded ${samples.length} samples from ${files.length} local day file(s) in ${dir}`)
   } else {
     const protoRes = await fetch(`${api}/v1/track-record/benchmark/protocol`)
-    if (protoRes.ok) {
-      const body = await protoRes.text()
-      const headerHash = protoRes.headers.get('x-content-sha256')
-      const computedHash = sha256Hex(body)
-      const parsed = JSON.parse(body)
-      if (parsed?.protocol?.frozenAt) cutoff = parsed.protocol.frozenAt
-      console.log(
-        `Protocol ${parsed?.protocol?.version ?? 'unknown'} frozenAt=${cutoff} SHA-256=${computedHash} (${headerHash === computedHash ? 'PASS' : 'MISMATCH'})`,
-      )
-      if (headerHash && headerHash !== computedHash) process.exit(1)
+    if (!protoRes.ok) {
+      console.error(`Failed to fetch benchmark protocol: HTTP ${protoRes.status}`)
+      process.exit(1)
+    }
+    const body = await protoRes.text()
+    const headerHash = protoRes.headers.get('x-content-sha256')?.toLowerCase() ?? null
+    const computedHash = sha256Hex(body)
+    const parsed = JSON.parse(body)
+    if (parsed?.protocol?.frozenAt) cutoff = parsed.protocol.frozenAt
+    const pinnedMatch = computedHash === expectedSha256
+    const headerMatch = !headerHash || headerHash === expectedSha256
+    console.log(
+      `Protocol ${parsed?.protocol?.version ?? 'unknown'} frozenAt=${cutoff} SHA-256=${computedHash} pinned=${pinnedMatch ? 'PASS' : 'MISMATCH'} header=${headerMatch ? 'PASS' : 'MISMATCH'}`,
+    )
+    if (!pinnedMatch || !headerMatch) {
+      console.error(`Expected pinned protocol SHA-256 ${expectedSha256}, got body=${computedHash}, header=${headerHash}`)
+      process.exit(1)
     }
     const idx = await (await fetch(`${api}/v1/track-record/samples`)).json()
+    const indexSnap = idx.snapshot?.snapshotId ?? null
+    const observedUntil = idx.snapshot?.observedUntil ?? null
+    const daySnaps = new Set()
     for (const day of idx.days ?? []) {
       const data = await (await fetch(`${api}${day.json}`)).json()
+      if (data.snapshot?.snapshotId) daySnaps.add(data.snapshot.snapshotId)
       if (Array.isArray(data.samples)) samples.push(...data.samples)
     }
-    console.log(`Fetched ${samples.length} samples across ${(idx.days ?? []).length} day(s) from ${api}`)
+    const snapAligned = indexSnap !== null && daySnaps.size === 1 && daySnaps.has(indexSnap)
+    console.log(
+      `Fetched ${samples.length} samples across ${(idx.days ?? []).length} day(s) from ${api} | snapshot=${indexSnap ?? 'n/a'} observedUntil=${observedUntil ?? 'n/a'} aligned=${snapAligned}`,
+    )
   }
 
-  printPeriod(`Prospective Holdout (t0 >= ${cutoff})`, samples.filter((s) => s.t0 >= cutoff))
-  printPeriod(`Exploratory Window (t0 < ${cutoff})`, samples.filter((s) => s.t0 < cutoff))
+  const cutoffMs = Date.parse(cutoff)
+  const releaseMs = Date.parse(releaseAt)
+  printPeriod(`Prospective Holdout (protocol cutoff t0 >= ${cutoff})`, samples.filter((s) => isoMs(s.t0) >= cutoffMs))
+  printPeriod(`Post-Release Holdout (${PUBLIC_RELEASE_TAG} published t0 >= ${releaseAt})`, samples.filter((s) => isoMs(s.t0) >= releaseMs))
+  printPeriod(`Exploratory Window (t0 < ${cutoff})`, samples.filter((s) => isoMs(s.t0) < cutoffMs))
 }
 
 if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('verify-benchmark.mjs')) {

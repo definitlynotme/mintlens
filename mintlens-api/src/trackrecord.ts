@@ -1,4 +1,4 @@
-import { ATTRIBUTION, type Attribution, type PoolCard, type QuickRiskLevel, type RiskVerdict, type TrackCard, type TrackCardRule, type TrackCommitStatus, type XRayResponse } from './contract.ts'
+import { ATTRIBUTION, type Attribution, type PoolCard, type QuickRiskLevel, type RiskVerdict, type TrackCard, type TrackCardRule, type TrackCommitStatus, type TrackSnapshotMeta, type XRayResponse } from './contract.ts'
 import { createCtx, memo, type Ctx } from './ctx.ts'
 import { rpcUrls, type Env } from './env.ts'
 import { cardsOf, loadNewPools, loadTrendingPools } from './market.ts'
@@ -2307,6 +2307,7 @@ export interface RecentSample {
 export interface TrackDay {
   day: string
   samples: number
+  updatedAt?: string | null
   json: string
   csv: string
 }
@@ -2337,6 +2338,8 @@ export interface TrackReport {
   generatedAt: string
   collectionStartedAt: string | null
   lastRunAt: string | null
+  /** Deterministic snapshot identity shared with /v1/track-record/benchmark and /v1/track-record/samples. */
+  snapshot: TrackSnapshotMeta
   /**
    * High risk against Caution or Low risk and all of them, at the longest horizon both have outcomes for, with
    * counts: over the tokens with $5K or more of liquidity at the verdict, or all tokens while those have none.
@@ -2433,8 +2436,54 @@ function methodCommitView(state: TrackState, sha256: string | null): MethodCommi
 
 const dayLinks = (day: string) => ({ json: `/v1/track-record/samples?day=${day}`, csv: `/v1/track-record/samples.csv?day=${day}` })
 
+/** Parses the UTC timestamp prefix of a DayRef `rev` (`<base36-ms>-<rand>`), or null when unavailable. */
+function revUpdatedAt(rev: string | undefined): string | null {
+  if (!rev) return null
+  const prefix = rev.split('-')[0]
+  if (!prefix) return null
+  const ms = Number.parseInt(prefix, 36)
+  return Number.isFinite(ms) && ms > 1_577_836_800_000 ? iso(ms) : null
+}
+
+/** Deterministic snapshot identity shared across /track-record, /benchmark, and /samples exports for a given state. */
+export function snapshotOf(state: TrackState): TrackSnapshotMeta {
+  const counts = new Map<string, number>()
+  const add = (day: string, n: number) => counts.set(day, (counts.get(day) ?? 0) + n)
+  const dayRevMap = new Map<string, string | undefined>()
+  const liveDays = new Set<string>()
+  for (const d of state.days) {
+    add(d.day, Object.values(d.hours).reduce((sum, n) => sum + n, 0))
+    dayRevMap.set(d.day, d.rev)
+  }
+  for (const c of state.cohorts) {
+    const day = dayOf(c.hour)
+    liveDays.add(day)
+    if (!state.days.some((d) => c.hour in d.hours)) add(day, c.n)
+  }
+  if (state.open && state.open.samples.length > 0) {
+    const day = dayOf(state.open.hour)
+    liveDays.add(day)
+    add(day, state.open.samples.length)
+  }
+  const sortedDays = [...counts.keys()].sort(byText)
+  const dayUpdatedAt: Record<string, string | null> = {}
+  let totalSamples = 0
+  for (const day of sortedDays) {
+    totalSamples += counts.get(day) ?? 0
+    dayUpdatedAt[day] = liveDays.has(day) ? state.lastRunAt : (revUpdatedAt(dayRevMap.get(day)) ?? state.lastRunAt)
+  }
+  const observedUntil = state.lastRunAt
+  const stamp = observedUntil ? `${observedUntil.replace(/[-:]/g, '').slice(0, 15)}Z` : 'empty'
+  const sigHex = mintHash(JSON.stringify([observedUntil, totalSamples, state.counts.outcomes, dayUpdatedAt]))
+  return {
+    snapshotId: `snap-${stamp}-n${totalSamples}-o${state.counts.outcomes}-${sigHex}`,
+    observedUntil,
+    dayUpdatedAt,
+  }
+}
+
 /** The UTC days with samples, oldest first. */
-function daysOf(state: TrackState): TrackDay[] {
+function daysOf(state: TrackState, snapshot = snapshotOf(state)): TrackDay[] {
   const counts = new Map<string, number>()
   const add = (day: string, n: number) => counts.set(day, (counts.get(day) ?? 0) + n)
   for (const d of state.days) add(d.day, Object.values(d.hours).reduce((sum, n) => sum + n, 0))
@@ -2442,7 +2491,7 @@ function daysOf(state: TrackState): TrackDay[] {
   if (state.open && state.open.samples.length > 0) add(dayOf(state.open.hour), state.open.samples.length)
   return [...counts]
     .sort(([a], [b]) => byText(a, b))
-    .map(([day, samples]) => ({ day, samples, ...dayLinks(day) }))
+    .map(([day, samples]) => ({ day, samples, updatedAt: snapshot.dayUpdatedAt[day] ?? null, ...dayLinks(day) }))
 }
 
 function recentOf(ref: Omit<RecentRef, 'hour' | 'i'>, row: Row | undefined): RecentSample {
@@ -2885,11 +2934,13 @@ function reportOf(
   const rows = c[O_ROWS]
   const withVerdict = c[O_WITH_VERDICT]
   const { firstSeen, picked } = state.counts
+  const snapshot = snapshotOf(state)
   return {
     service: 'mintlens-api',
     generatedAt: iso(now),
     collectionStartedAt: state.startedAt,
     lastRunAt: state.lastRunAt,
+    snapshot,
     headline: headlineOf(headlineRows),
     headlineRows,
     method: TRACK_METHOD,
@@ -2924,7 +2975,7 @@ function reportOf(
     calibrationFloor: calibrationOf(HORIZONS.map((_, h) => scoreView(c, O_SCORE_FLOOR, h, brier.floor[h]))),
     commitments,
     recent,
-    data: { days: daysOf(state), index: '/v1/track-record/samples', page: '/track-record' },
+    data: { days: daysOf(state, snapshot), index: '/v1/track-record/samples', page: '/track-record' },
     attribution: ATTRIBUTION,
   }
 }
@@ -3304,6 +3355,7 @@ export function trackCardOf(report: TrackReport): TrackCard {
     v: 1,
     generatedAt: report.generatedAt,
     collectionStartedAt: report.collectionStartedAt,
+    snapshot: report.snapshot,
     method: { version: m.version, frozenAt: m.frozenAt, sha256: m.sha256, status: cardStatus(m), explorerUrl: m.explorerUrl, outcomesAtFreeze: m.outcomesAtFreeze, canonical: m.canonical },
     counts: {
       sampled: report.sampling.sampled,
@@ -3421,8 +3473,11 @@ async function loadDay(ctx: Ctx, day: string): Promise<DayData> {
     samples.push(...openSamples())
     return { state, samples, unreadableHours: list.filter((_, i) => records[i] === null) }
   }
-  // A day whose hours all have their outcomes does not change any more.
-  return memo(`track-record:day:${day}`, live ? 5 * MINUTE : 6 * HOUR, load, (data) => data.unreadableHours.length === 0)
+  // A day whose hours all have their outcomes does not change any more; live days re-key whenever state advances
+  // so raw exports, summary report, and benchmark report align on the same snapshot.
+  const dayRef = state.days.find((d) => d.day === day)
+  const dayStamp = live ? (state.lastRunAt ?? 'live') : (dayRef?.rev ?? 'done')
+  return memo(`track-record:day:${day}:${dayStamp}`, live ? 5 * MINUTE : 6 * HOUR, load, (data) => data.unreadableHours.length === 0)
 }
 
 function exported(samples: HourSample[]): ExportedSample[] {
@@ -3435,17 +3490,20 @@ function exported(samples: HourSample[]): ExportedSample[] {
 export async function trackSamplesIndex(ctx: Ctx): Promise<{
   generatedAt: string
   collectionStartedAt: string | null
+  snapshot: TrackSnapshotMeta
   note: string
   days: TrackDay[]
   method: typeof TRACK_METHOD
   attribution: Attribution
 }> {
   const state = await readStateForExport(ctx)
+  const snapshot = snapshotOf(state)
   return {
     generatedAt: iso(Date.now()),
     collectionStartedAt: state.startedAt,
+    snapshot,
     note: 'One file per UTC day, by the hour each token was sampled in: every sample with its raw figures, and its outcome classes under the method printed here.',
-    days: daysOf(state),
+    days: daysOf(state, snapshot),
     method: TRACK_METHOD,
     attribution: ATTRIBUTION,
   }
@@ -3458,7 +3516,9 @@ export async function trackSamplesJson(
 ): Promise<{
   generatedAt: string
   collectionStartedAt: string | null
+  snapshot: TrackSnapshotMeta
   day: string
+  dayUpdatedAt: string | null
   method: typeof TRACK_METHOD
   count: number
   unreadableHours: string[]
@@ -3466,11 +3526,14 @@ export async function trackSamplesJson(
   attribution: Attribution
 }> {
   const { state, samples, unreadableHours } = await loadDay(ctx, day)
+  const snapshot = snapshotOf(state)
   const rows = exported(samples)
   return {
     generatedAt: iso(Date.now()),
     collectionStartedAt: state.startedAt,
+    snapshot,
     day,
+    dayUpdatedAt: snapshot.dayUpdatedAt[day] ?? null,
     method: TRACK_METHOD,
     count: rows.length,
     unreadableHours,

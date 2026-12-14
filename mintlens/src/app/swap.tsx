@@ -46,6 +46,7 @@ import {
   resolveSwapCta,
   validateSwapBeforeBuild,
   type ActiveQuoteResult,
+  type BalanceCheckStatus,
   type ConfirmedSwapTerms,
   type LiveSwapIntent,
 } from '@/features/swap/quote-state'
@@ -257,6 +258,7 @@ export default function SwapScreen() {
   const [revokedByRefresh, setRevokedByRefresh] = useState(false)
   const [busy, setBusy] = useState(false)
   const [checkingFunds, setCheckingFunds] = useState(false)
+  const [balanceUnknown, setBalanceUnknown] = useState(false)
   const [balanceNotice, setBalanceNotice] = useState<string | null>(null)
   const [error, setError] = useState<Problem | null>(null)
   // The swap (by its funds key) whose quote was refused as stale and fetched again.
@@ -281,6 +283,7 @@ export default function SwapScreen() {
     setImmediateAmount(initialTypedAmount)
     setConfirmed(null)
     setRevokedByRefresh(false)
+    setBalanceUnknown(false)
     setBalanceNotice(null)
     setError(null)
     setRequoted(null)
@@ -423,11 +426,12 @@ export default function SwapScreen() {
     liveStateRef.current = { intent: liveIntent, confirmed: activeConfirmed, quote: data, staleReason }
   })
 
-  // What the wallet is missing for the swap on screen. Checked in the background once a connected wallet has a
-  // mainnet quote, so an empty wallet hears it before tapping; the tap checks again. It reads Solana only, never
-  // the wallet, and a failed read says nothing.
+  // What the wallet is missing for the swap on screen. Checked before showing "Review in wallet" so an empty
+  // wallet, slow network, or amount switch never flashes an actionable swap button before balance is verified;
+  // tapping Swap checks again right before signing.
+  const fundsEnabled = onMainnet && session.address !== null && data !== null && !sent
   const funds = useQuery({
-    enabled: onMainnet && session.address !== null && data !== null && !sent,
+    enabled: fundsEnabled,
     queryFn: () =>
       data && session.address
         ? findSwapShortfall({ client, input, quote: data, walletAddress: session.address })
@@ -436,7 +440,20 @@ export default function SwapScreen() {
     retry: false,
     staleTime: 15_000,
   })
-  const shortfall = onMainnet && data !== null ? (funds.data ?? null) : null
+  const balanceStatus: BalanceCheckStatus = !fundsEnabled
+    ? 'idle'
+    : checkingFunds || funds.isPending || (funds.isFetching && funds.data === undefined && !funds.isError)
+      ? 'checking'
+      : balanceUnknown || funds.isError
+        ? 'unknown'
+        : typeof funds.data === 'string' && funds.data.length > 0
+          ? 'shortfall'
+          : 'sufficient'
+  const shortfall = balanceStatus === 'shortfall' ? (funds.data ?? null) : null
+  const balanceUnknownMessage =
+    balanceStatus === 'unknown'
+      ? 'Could not verify your mainnet balance right now (Solana RPC did not answer). Tap below to recheck — the quote and risk check above are live.'
+      : null
   const needsOverride = Boolean(data && guard?.requiresOverride && !guard.blocked && !override)
 
   // A signature only means the wallet sent the swap: follow it until Solana confirms or rejects it.
@@ -464,6 +481,7 @@ export default function SwapScreen() {
   }, [])
 
   const cta = resolveSwapCta({
+    balanceStatus,
     blocked: Boolean(guard?.blocked),
     isConnected: session.isConnected,
     isNoRoute: isNoRouteError,
@@ -559,6 +577,7 @@ export default function SwapScreen() {
     if (!data || !session.address || checkingFunds) return
     haptic.tap()
     setCheckingFunds(true)
+    setBalanceUnknown(false)
     setError(null)
     setBalanceNotice(null)
     try {
@@ -571,7 +590,8 @@ export default function SwapScreen() {
         haptic.warning()
       }
     } catch {
-      setBalanceNotice('Could not reach Solana RPC to recheck balance. Quote and risk check remain live.')
+      setBalanceUnknown(true)
+      setBalanceNotice('Could not reach Solana RPC to verify balance. Quote and risk check remain live.')
     } finally {
       setCheckingFunds(false)
     }
@@ -592,6 +612,7 @@ export default function SwapScreen() {
     setImmediateAmount(immediate ? next : null)
     setConfirmed(null)
     setRevokedByRefresh(false)
+    setBalanceUnknown(false)
     setBalanceNotice(null)
     setError(null)
     setRequoted(null)
@@ -606,6 +627,7 @@ export default function SwapScreen() {
     setImmediateAmount(nextAmount)
     setConfirmed(null)
     setRevokedByRefresh(false)
+    setBalanceUnknown(false)
     setBalanceNotice(null)
     setError(null)
     setRequoted(null)
@@ -616,6 +638,7 @@ export default function SwapScreen() {
     setChosenMajor(next)
     setConfirmed(null)
     setRevokedByRefresh(false)
+    setBalanceUnknown(false)
     setBalanceNotice(null)
     setError(null)
     setRequoted(null)
@@ -638,6 +661,7 @@ export default function SwapScreen() {
     })
     setConfirmed(null)
     setRevokedByRefresh(false)
+    setBalanceUnknown(false)
     setBalanceNotice(null)
     setError(null)
     setRequoted(null)
@@ -681,17 +705,25 @@ export default function SwapScreen() {
     let signing = false
     try {
       const walletAddress = session.address ?? (await session.connect()).address
-      // An unfunded swap can only fail on the network after the user signed it, so check first and
-      // keep the wallet closed. If the balance read itself fails, the wallet still gets the final say.
-      // What the tap finds replaces the background answer, so the two never disagree.
-      const missing = await findSwapShortfall({ client, input, quote: snapshotQuote, walletAddress }).then(
+      // An unfunded swap can only fail on the network after the user signed it, so check again right before signing.
+      // What the tap finds replaces the background answer so the two never disagree.
+      const balanceCheck = await findSwapShortfall({ client, input, quote: snapshotQuote, walletAddress }).then(
         (found) => {
+          setBalanceUnknown(false)
           queryClient.setQueryData(fundsKey(walletAddress), found)
-          return found
+          return { ok: true as const, shortfall: found }
         },
-        () => null,
+        () => ({ ok: false as const, shortfall: null }),
       )
-      if (missing) {
+      if (!balanceCheck.ok) {
+        haptic.warning()
+        setBalanceUnknown(true)
+        setBalanceNotice(
+          'Could not verify your mainnet balance right now. Check RPC connectivity and tap Recheck balance.',
+        )
+        return
+      }
+      if (balanceCheck.shortfall) {
         haptic.warning()
         return
       }
@@ -1314,7 +1346,15 @@ export default function SwapScreen() {
                 tone={colors.danger}
               />
             ) : null}
-            {balanceNotice ? <Notice icon="checkmark-circle" message={balanceNotice} tone={colors.info} /> : null}
+            {balanceNotice ? (
+              <Notice
+                icon={balanceUnknown ? 'alert-circle' : 'checkmark-circle'}
+                message={balanceNotice}
+                tone={balanceUnknown ? colors.caution : colors.info}
+              />
+            ) : balanceUnknownMessage ? (
+              <Notice icon="alert-circle" message={balanceUnknownMessage} tone={colors.caution} />
+            ) : null}
             {shortfall ? <Notice icon="wallet-outline" message={shortfall} tone={colors.caution} /> : null}
             {sameTickerPair && data ? (
               <Txt color={colors.textSecondary} numberOfLines={2} style={{ textAlign: 'center' }} variant="caption">
@@ -1365,12 +1405,19 @@ export default function SwapScreen() {
                     ? 'hand-left'
                     : cta.mode === 'edit_amount'
                       ? 'create-outline'
-                      : cta.mode === 'retry_quote' || cta.mode === 'recheck_balance'
-                        ? 'refresh'
-                        : 'swap-horizontal'
+                      : cta.mode === 'checking_balance'
+                        ? 'wallet-outline'
+                        : cta.mode === 'retry_quote' || cta.mode === 'recheck_balance'
+                          ? 'refresh'
+                          : 'swap-horizontal'
                 }
                 label={cta.label}
-                loading={busy || checkingFunds || (cta.mode === 'retry_quote' && quote.isFetching)}
+                loading={
+                  busy ||
+                  checkingFunds ||
+                  cta.mode === 'checking_balance' ||
+                  (cta.mode === 'retry_quote' && quote.isFetching)
+                }
                 onPress={() => {
                   if (cta.mode === 'edit_amount') {
                     focusAmountInput()
@@ -1389,7 +1436,10 @@ export default function SwapScreen() {
                     ? guard?.requiresOverride
                       ? 'danger'
                       : 'primary'
-                    : cta.mode === 'edit_amount' || cta.mode === 'retry_quote' || cta.mode === 'recheck_balance'
+                    : cta.mode === 'edit_amount' ||
+                        cta.mode === 'retry_quote' ||
+                        cta.mode === 'checking_balance' ||
+                        cta.mode === 'recheck_balance'
                       ? 'secondary'
                       : guard?.requiresOverride
                         ? 'danger'

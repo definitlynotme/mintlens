@@ -1238,7 +1238,13 @@ test('the report, the per-day raw exports and the public page show every sample,
   assert.equal(report.recent.length, 2)
   assert.equal(report.recent[0].mint, formula.mint, 'newest first')
   assert.equal(report.recent[0].h24, 'pending')
-  const today = { day: '2026-12-10', samples: 2, json: '/v1/track-record/samples?day=2026-12-10', csv: '/v1/track-record/samples.csv?day=2026-12-10' }
+  const today = {
+    day: '2026-12-10',
+    samples: 2,
+    updatedAt: report.snapshot.dayUpdatedAt['2026-12-10'],
+    json: '/v1/track-record/samples?day=2026-12-10',
+    csv: '/v1/track-record/samples.csv?day=2026-12-10',
+  }
   assert.deepEqual(report.data, { days: [today], index: '/v1/track-record/samples', page: '/track-record' })
 
   const index = await (await get('/v1/track-record/samples')).json()
@@ -1678,7 +1684,7 @@ test('a compact card for the app: counts, collapse rate by verdict with interval
   // The rules carry their k and n too (TrackCardRule.precision and .recall): about 3 KB more than without.
   assert.ok(text.length < 13_000, `${text.length} bytes`)
   const card = JSON.parse(text)
-  assert.deepEqual(Object.keys(card), ['v', 'generatedAt', 'collectionStartedAt', 'method', 'counts', 'headline', 'headlineRows', 'byVerdict', 'baselines', 'commitments', 'links', 'attribution'])
+  assert.deepEqual(Object.keys(card), ['v', 'generatedAt', 'collectionStartedAt', 'snapshot', 'method', 'counts', 'headline', 'headlineRows', 'byVerdict', 'baselines', 'commitments', 'links', 'attribution'])
   assert.equal(card.v, 1)
   assert.deepEqual(card.method, { version: 'v1', frozenAt: TRACK_METHOD.frozenAt, sha256: await methodSha256(), status: 'pending', explorerUrl: null, outcomesAtFreeze: null, canonical: '/v1/track-record/method' })
   assert.deepEqual(card.counts, { sampled: 1, withVerdict: 1, measured: { h24: 0, h72: 0 }, pending: { h24: 1, h72: 1 }, unknown: { h24: 0, h72: 0 } })

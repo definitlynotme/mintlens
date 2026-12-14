@@ -1,6 +1,6 @@
 {
   "name": "mintlens-api",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
   "type": "module",
   "description": "Cloudflare Worker data proxy for MintLens (Solana Seeker + CoinGecko API). Every CoinGecko call goes through here so no API key ever ships in the app.",

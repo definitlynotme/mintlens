@@ -36,7 +36,7 @@ export const SKR_MINT = 'SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3'
 export const WSOL_MINT = 'So11111111111111111111111111111111111111112'
 export const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
 
-export const APP_VERSION = '1.1.1'
+export const APP_VERSION = '1.1.2'
 export const COINGECKO_API_URL = 'https://www.coingecko.com/en/api'
 export const GECKOTERMINAL_URL = 'https://www.geckoterminal.com'
 

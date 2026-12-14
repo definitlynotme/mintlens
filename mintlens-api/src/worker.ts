@@ -32,7 +32,7 @@ import { buildWalletAudit } from './wallet.ts'
 import { buildOhlcv, buildXRay, buildXRayExtra, extraCacheControl, isSettled, parseRange } from './xray.ts'
 
 // Not exported: workerd treats every named export of the main module as an entrypoint and refuses one that is not a handler.
-const VERSION = '1.1.1'
+const VERSION = '1.1.2'
 
 interface ExecutionContextLike {
   waitUntil(work: Promise<unknown>): void
@@ -164,12 +164,19 @@ async function route(request: Request, ctx: Ctx): Promise<Response> {
   if (method === 'GET' && path === '/privacy') return html(privacyPage())
   if (method === 'GET' && path === '/terms') return html(termsPage())
   if (method === 'GET' && (path === '/icon.png' || path === '/favicon.ico')) {
-    return new Response(base64ToBytes(ICON_PNG_BASE64).buffer as ArrayBuffer, { headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' } })
+    return new Response(base64ToBytes(ICON_PNG_BASE64).buffer as ArrayBuffer, {
+      headers: { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400, s-maxage=86400' },
+    })
   }
   if (method === 'GET' && path === '/.well-known/assetlinks.json') {
     // Wallets compare the media type literally: a `; charset=…` suffix or a redirect fails verification.
     return new Response(JSON.stringify(assetLinks(ctx.env)), {
-      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300', 'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'public, max-age=3600, s-maxage=86400',
+        'Access-Control-Allow-Origin': '*',
+        'X-Content-Type-Options': 'nosniff',
+      },
     })
   }
   if (method === 'GET' && path === '/track-record') {

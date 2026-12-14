@@ -3,7 +3,7 @@
     "name": "MintLens",
     "slug": "mintlens",
     "description": "Scan any Solana token and get a CoinGecko-powered risk verdict in seconds. Rug-watch alerts, wallet audit and guarded swaps for the long tail.",
-    "version": "1.1.1",
+    "version": "1.1.2",
     "scheme": "mintlens",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
@@ -11,7 +11,7 @@
     "icon": "./assets/images/icon.png",
     "android": {
       "package": "com.mintlens.app",
-      "versionCode": 6,
+      "versionCode": 7,
       "allowBackup": false,
       "intentFilters": [
         {

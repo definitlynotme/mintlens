@@ -26,12 +26,16 @@ function setup({
   permissionState = null,
   walletRef = null,
   onStorageSet = null,
+  initialStorage = null,
+  presentedNotifications = null,
+  scheduledNotifications = null,
+  delayEventsMs = 0,
 } = {}) {
   const scheduled = []
   const sinceCalls = []
   let cursor = ''
   let cursors = {}
-  const mem = new Map()
+  const mem = new Map(initialStorage ? Object.entries(initialStorage) : [])
   const Notifications = {
     AndroidImportance: { HIGH: 4, MAX: 5 },
     AndroidNotificationVisibility: { PUBLIC: 1 },
@@ -43,10 +47,12 @@ function setup({
       return { granted, canAskAgain: !granted }
     },
     requestPermissionsAsync: async () => ({ granted }),
+    getPresentedNotificationsAsync: async () => (presentedNotifications ? presentedNotifications() : []),
+    getAllScheduledNotificationsAsync: async () => (scheduledNotifications ? scheduledNotifications() : []),
     scheduleNotificationAsync: async (req) => {
       if (onSchedule) onSchedule(req)
       scheduled.push(req)
-      return `id-${scheduled.length}`
+      return req.identifier ?? `id-${scheduled.length}`
     },
   }
   const modules = {
@@ -67,6 +73,7 @@ function setup({
         checkAlerts: async () => ({ checkedAt: new Date().toISOString(), checked: 1, events: [] }),
         alertEvents: async (_token, since) => {
           sinceCalls.push(since ?? null)
+          if (delayEventsMs > 0) await new Promise((resolve) => setTimeout(resolve, delayEventsMs))
           return { checkedAt: new Date().toISOString(), checked: 0, events }
         },
       },
@@ -90,7 +97,7 @@ function setup({
   }
   modules['@/lib/format'] = load('lib/format', modules)
   const notif = load('lib/notifications', modules)
-  return { ...notif, scheduled, sinceCalls, getCursor: () => cursor }
+  return { ...notif, scheduled, sinceCalls, getCursor: () => cursor, storageSnapshot: () => Object.fromEntries(mem) }
 }
 
 function makeEvent(id, mint, symbol, type, at, extra = {}) {
@@ -415,4 +422,107 @@ test('per-wallet progress, overlap window, and ID deduplication deliver early, l
     nDisk.scheduled.map((s) => s.content.data.eventId),
     ['d1'],
   )
+})
+
+test('concurrent cross-wallet polls isolate per wallet, persist-write failures never duplicate, and power-loss recovery reconciles OS identifiers', async () => {
+  // 1. Concurrent cross-wallet polls run independently while same-wallet overlaps still coalesce.
+  let current = 'wallet-1'
+  const feed = [
+    makeEvent('one', LISTED_SKR, 'SKR', 'LIQUIDITY_DROP_PCT', '2026-12-14T07:20:00.000Z', { wallet: 'wallet-1' }),
+    makeEvent('two', FAKE_SKR, 'SKR', 'LIQUIDITY_DROP_PCT', '2026-12-14T07:20:00.000Z', { wallet: 'wallet-2' }),
+  ]
+  const nConc = setup({ events: feed, walletRef: { get: () => current }, delayEventsMs: 15 })
+  const p1 = nConc.pollAlerts({ evaluate: false })
+  const p1Dup = nConc.pollAlerts({ evaluate: false })
+  assert.equal(p1, p1Dup, 'same-wallet overlapping polls coalesce')
+  current = 'wallet-2'
+  const p2 = nConc.pollAlerts({ evaluate: false })
+  assert.notEqual(p1, p2, 'switching wallet while poll is in flight starts an isolated poll')
+  const [res1, res2] = await Promise.all([p1, p2])
+  assert.deepEqual([...res1.map((e) => e.id)], ['one'])
+  assert.deepEqual([...res2.map((e) => e.id)], ['two'])
+  assert.equal(nConc.sinceCalls.length, 2, 'each wallet queried the server independently')
+  assert.deepEqual(
+    nConc.scheduled.map((s) => s.content.data.eventId).sort(),
+    ['one', 'two'],
+    'both wallets delivered on the first concurrent round',
+  )
+  assert.deepEqual(
+    nConc.scheduled.map((s) => s.identifier).sort(),
+    ['watchdog:wallet-1:one', 'watchdog:wallet-2:two'],
+    'deterministic per-wallet OS notification identifiers are set',
+  )
+
+  // 2. Transient wallet-state write failure right after OS scheduling never duplicates and heals disk on next poll.
+  let failOnce = true
+  const evt = makeEvent('a', LISTED_SKR, 'SKR', 'LIQUIDITY_DROP_PCT', '2026-12-14T07:20:00.000Z')
+  const nWriteFail = setup({
+    events: [evt],
+    onStorageSet: (k) => {
+      if (failOnce && k === 'watchdog-wallet-state.v2') {
+        failOnce = false
+        throw new Error('mock local state write interruption')
+      }
+    },
+  })
+  await nWriteFail.pollAlerts({ evaluate: false })
+  await nWriteFail.pollAlerts({ evaluate: false })
+  await nWriteFail.pollAlerts({ evaluate: false })
+  assert.equal(failOnce, false)
+  assert.deepEqual(
+    nWriteFail.scheduled.map((s) => s.content.data.eventId),
+    ['a'],
+    'event is scheduled strictly once even when local wallet-state write fails after OS scheduling',
+  )
+  const healedState = JSON.parse(nWriteFail.storageSnapshot()['watchdog-wallet-state.v2'])
+  assert.ok(healedState['wallet-1'].delivered.includes('a'), 'disk state heals on subsequent poll')
+
+  // 3. Simulated power loss right after OS scheduling (before wallet-state persisted): cold restart reconciles via OS notification IDs.
+  let crashBeforeWalletState = true
+  const nCrash = setup({
+    events: [evt],
+    onStorageSet: (k) => {
+      if (crashBeforeWalletState && k === 'watchdog-wallet-state.v2') {
+        throw new Error('simulated power loss')
+      }
+    },
+  })
+  await nCrash.pollAlerts({ evaluate: false })
+  assert.equal(nCrash.scheduled.length, 1)
+  const snapshotAtCrash = nCrash.storageSnapshot()
+  assert.equal(snapshotAtCrash['watchdog-wallet-state.v2'], undefined, 'wallet state was never persisted before crash')
+
+  // Cold restart with fresh in-memory state, persisted snapshot from before crash, and OS tray still holding the scheduled notification.
+  const osTray = nCrash.scheduled.map((req) => ({ request: req }))
+  const nReboot = setup({
+    events: [evt],
+    initialStorage: snapshotAtCrash,
+    presentedNotifications: () => osTray,
+  })
+  await nReboot.pollAlerts({ evaluate: false })
+  assert.equal(nReboot.scheduled.length, 0, 'cold restart reconciles OS notification ID and does not re-send')
+  const recovered = JSON.parse(nReboot.storageSnapshot()['watchdog-wallet-state.v2'])
+  assert.ok(recovered['wallet-1'].delivered.includes('a'), 'reconciled event is persisted to wallet state')
+
+  // 4. 10-minute lookback boundary: 10m lag is recovered; 11m lag is outside lookback window.
+  const mk = (id, mm) => makeEvent(id, LISTED_SKR, 'SKR', 'LIQUIDITY_DROP_PCT', `2026-12-14T07:${mm}:00.000Z`)
+  for (const [minute, expectDelayed] of [
+    ['10', true],
+    ['09', false],
+  ]) {
+    const boundaryFeed = [mk('first', '20')]
+    const nBound = setup({
+      events: boundaryFeed,
+    })
+    // Emulate inclusive server `since` filter by checking computed querySince.
+    await nBound.pollAlerts({ evaluate: false })
+    boundaryFeed.push(mk('delayed', minute))
+    const querySince = nBound.computeQuerySince(nBound.getWalletCursor('wallet-1'), null)
+    assert.equal(querySince, '2026-12-14T07:10:00.000Z')
+    const visibleOnServer = boundaryFeed.filter((e) => Date.parse(e.at) >= Date.parse(querySince))
+    assert.equal(
+      visibleOnServer.some((e) => e.id === 'delayed'),
+      expectDelayed,
+    )
+  }
 })

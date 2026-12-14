@@ -519,6 +519,7 @@ test('quote state: error takes precedence over updating, no-route offers Change 
 
   // Empty wallet with live quote promises 'Recheck balance', never 'Review in wallet'.
   const emptyWalletCta = h.resolveSwapCta({
+    balanceStatus: 'shortfall',
     blocked: false,
     isConnected: true,
     isNoRoute: false,
@@ -529,6 +530,68 @@ test('quote state: error takes precedence over updating, no-route offers Change 
     staleReason: 'none',
   })
   assert.deepEqual({ ...emptyWalletCta }, { mode: 'recheck_balance', disabled: false, label: 'Recheck balance' })
+
+  // While balance check is in flight (initial load, slow network, or switching amount), CTA shows 'Checking balance…' and NEVER flashes 'Review in wallet'.
+  const checkingCta = h.resolveSwapCta({
+    balanceStatus: 'checking',
+    blocked: false,
+    isConnected: true,
+    isNoRoute: false,
+    needsOverride: false,
+    onMainnet: true,
+    shortfall: null,
+    side: 'buy',
+    staleReason: 'none',
+  })
+  assert.deepEqual({ ...checkingCta }, { mode: 'checking_balance', disabled: true, label: 'Checking balance…' })
+
+  // When RPC balance read fails, CTA surfaces unverified balance and invites recheck instead of promising wallet review.
+  const unknownCta = h.resolveSwapCta({
+    balanceStatus: 'unknown',
+    blocked: false,
+    isConnected: true,
+    isNoRoute: false,
+    needsOverride: false,
+    onMainnet: true,
+    shortfall: null,
+    side: 'buy',
+    staleReason: 'none',
+  })
+  assert.deepEqual(
+    { ...unknownCta },
+    { mode: 'recheck_balance', disabled: false, label: 'Balance unverified · Recheck' },
+  )
+
+  // Under needsOverride while balance is still checking, CTA stays 'Confirm warnings to continue' instead of flashing 'Review in wallet'.
+  const overrideWhileChecking = h.resolveSwapCta({
+    balanceStatus: 'checking',
+    blocked: false,
+    isConnected: true,
+    isNoRoute: false,
+    needsOverride: true,
+    onMainnet: true,
+    shortfall: null,
+    side: 'buy',
+    staleReason: 'none',
+  })
+  assert.deepEqual(
+    { ...overrideWhileChecking },
+    { mode: 'needs_override', disabled: true, label: 'Confirm warnings to continue' },
+  )
+
+  // Only once balance is confirmed sufficient does a connected wallet show 'Review in wallet'.
+  const sufficientCta = h.resolveSwapCta({
+    balanceStatus: 'sufficient',
+    blocked: false,
+    isConnected: true,
+    isNoRoute: false,
+    needsOverride: false,
+    onMainnet: true,
+    shortfall: null,
+    side: 'buy',
+    staleReason: 'none',
+  })
+  assert.deepEqual({ ...sufficientCta }, { mode: 'swap', disabled: false, label: 'Review in wallet' })
 
   // Same-ticker detection distinguishes unlisted SKR vs listed SKR while rejecting identical mints.
   const unlistedSkr = h.describeSwapAsset({ mint: LOOKALIKE_SKR, symbol: 'SKR', shortMint: '2Q1v…eyo2', listed: false })

@@ -32,6 +32,8 @@ export interface SwapAssetIdentity {
   shortStatus: string
 }
 
+export type BalanceCheckStatus = 'idle' | 'checking' | 'sufficient' | 'shortfall' | 'unknown'
+
 export type SwapCtaMode =
   | 'blocked'
   | 'wrong_network'
@@ -40,6 +42,7 @@ export type SwapCtaMode =
   | 'updating'
   | 'empty'
   | 'needs_override'
+  | 'checking_balance'
   | 'recheck_balance'
   | 'swap'
 
@@ -89,6 +92,7 @@ export function isNoRouteQuoteError(error: unknown): boolean {
 }
 
 export function resolveSwapCta({
+  balanceStatus,
   blocked,
   isConnected,
   isNoRoute,
@@ -98,6 +102,7 @@ export function resolveSwapCta({
   side,
   staleReason,
 }: {
+  balanceStatus?: BalanceCheckStatus
   blocked: boolean
   isConnected: boolean
   isNoRoute: boolean
@@ -107,6 +112,7 @@ export function resolveSwapCta({
   side: SwapSide
   staleReason: ActiveQuoteResult['staleReason']
 }): SwapCtaState {
+  const effectiveBalance: BalanceCheckStatus = balanceStatus ?? (shortfall ? 'shortfall' : 'idle')
   if (blocked) {
     return {
       mode: 'blocked',
@@ -118,7 +124,7 @@ export function resolveSwapCta({
     return {
       mode: 'wrong_network',
       disabled: true,
-      label: isConnected ? 'Switch app to mainnet' : 'Switch app to mainnet',
+      label: 'Switch app to mainnet',
     }
   }
   if (staleReason === 'error') {
@@ -140,15 +146,24 @@ export function resolveSwapCta({
       mode: 'needs_override',
       disabled: true,
       label:
-        isConnected && shortfall
+        isConnected &&
+        (effectiveBalance === 'checking' || effectiveBalance === 'shortfall' || effectiveBalance === 'unknown')
           ? 'Confirm warnings to continue'
           : isConnected
             ? 'Review in wallet'
             : 'Connect wallet & review',
     }
   }
-  if (isConnected && shortfall) {
-    return { mode: 'recheck_balance', disabled: false, label: 'Recheck balance' }
+  if (isConnected) {
+    if (effectiveBalance === 'checking') {
+      return { mode: 'checking_balance', disabled: true, label: 'Checking balance…' }
+    }
+    if (effectiveBalance === 'shortfall') {
+      return { mode: 'recheck_balance', disabled: false, label: 'Recheck balance' }
+    }
+    if (effectiveBalance === 'unknown') {
+      return { mode: 'recheck_balance', disabled: false, label: 'Balance unverified · Recheck' }
+    }
   }
   return {
     mode: 'swap',

@@ -459,7 +459,8 @@ export default function AlertsScreen() {
                     {schedule.queuedDeepScanMints > 0
                       ? ` (min. ${formatDurationMinutes(schedule.estimatedDeepScanMinutes)} rotation for ${schedule.queuedDeepScanMints} queued here; longer under load)`
                       : ''}
-                    , plus Android background delay (15m+).
+                    , plus Android background delay (15m+). Local alerts re-check a 10m lookback window per wallet and
+                    deduplicate by event ID (older events still list under Recent alerts).
                   </Txt>
                   <Txt style={{ marginTop: 4 }} variant="caption">
                     Last successful server check:{' '}
