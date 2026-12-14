@@ -613,19 +613,14 @@
             <p class="eyebrow">Seeker · Solana Mobile · CoinGecko API</p>
             <h1>Know before<br />you <span>ape</span>.</h1>
             <p class="lead">
-              MintLens helps Seeker users spot lookalike Solana tokens before signing. Share a link, compare CoinGecko
-              liquidity and live Jupiter exit quotes, then verify how past verdicts held up via hourly SHA-256
-              commitments on Solana devnet (2026-12-14 04:36 UTC snapshot, 106 confirmed hourly batches / 1,007 sealed
-              of 1,013 sampled mints: at 72 h on $5K+ pools, 71 of 120 met the ≥90% drawdown/delisting rule and X-Ray
-              flagged 53/62 [85.5%] vs 0/17 [0.0%, 95% Wilson upper bound 18.4%] Low risk, AUC 0.868 vs equal-budget
-              pool age 52/62 [AUC 0.839]; across all 328 measured tokens at 72 h, High risk was 66/268 [24.6%] and AUC
-              0.448 — outcomes depend on starting liquidity, and a pre-registered <code>benchmark-v1</code> holdout
-              protocol freezes the <code>&lt;24 h</code> pool-age test at 2026-12-14 05:00 UTC).
+              Two tokens share a ticker. Share a link to MintLens, compare their Solana addresses and check the exit
+              quote before you sign. Then see how past warnings held up, including the ones we missed — backed by hourly
+              SHA-256 commitments on Solana devnet.
             </p>
             <div class="actions">
               <a
                 class="btn primary"
-                href="https://github.com/definitlynotme/mintlens/releases/download/v1.1.1/mintlens-v1.1.1.apk"
+                href="https://github.com/definitlynotme/mintlens/releases/download/v1.1.2/mintlens-v1.1.2.apk"
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true">
                   <path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14" stroke-linecap="round" stroke-linejoin="round" />
@@ -640,7 +635,7 @@
               </a>
             </div>
             <ul class="facts" aria-label="About this build">
-              <li>v1.1.1 (build 6) · 56 MB</li>
+              <li>v1.1.2 (build 7) · 56.2 MB</li>
               <li>Android 7.0+</li>
               <li>arm64-v8a and x86_64</li>
               <li>Release-signed</li>
@@ -652,12 +647,13 @@
         </div>
 
         <section id="demo" aria-labelledby="demo-title">
-          <h2 id="demo-title">The demo, in 2:23</h2>
+          <h2 id="demo-title">The demo, in 1:31</h2>
           <p class="sub">
-            Share a token link to MintLens and get the verdict, connect and sign in with Mobile Wallet Adapter, stamp
-            the verdict on-chain, inspect every check and exit/lookalike signal, review the live on-chain track record,
-            browse Radar and tokenized stocks, audit <code>gm.skr</code>, arm a watchdog, and check a Jupiter swap
-            before you sign it.
+            Share an unlisted <code>$SKR</code> lookalike link to MintLens, compare both Solana addresses, hit the risk
+            guard at 0.05 SOL and switch to CoinGecko’s listed <code>$SKR</code> preserving 0.05 SOL with an immediate
+            reverse exit quote, connect with verified MWA app identity and SIWS, follow a labelled test alert to
+            <code>Exit to USDC</code>, and inspect the dated 72 h track record — including the missed collapse
+            <code>AU79</code> and pre-registered <code>benchmark-v1</code>.
           </p>
           <figure class="film">
             <video controls playsinline preload="metadata" poster="poster.jpg" width="1920" height="1080">
@@ -665,7 +661,7 @@
               <a href="MintLens-demo.mp4">Download the film (MP4)</a>
             </video>
             <figcaption>
-              <span>Recorded on a physical Android phone (v1.1.0) with Solana Fake Wallet and English narration. Market data and on-chain track record are live.</span>
+              <span>Recorded live on a physical Xiaomi Android 17 phone running MintLens v1.1.2 (build 7) with Solana Fake Wallet and English narration. Market data and on-chain track record are live.</span>
               <span class="film-links">
                 <a href="MintLens-demo.mp4" download>Download the MP4</a>
                 <!--
@@ -695,9 +691,10 @@
                 <strong>Lens → SKR · Seeker</strong> under “Try one”, or share a lookalike <code>$SKR</code> mint:
                 contract identity, CoinGecko listing status and same-ticker address comparison render <strong>first</strong>
                 above the verdict ring. Scroll down on Lens for <strong>Does the verdict hold up?</strong> (live 24 h /
-                72 h <code>$5K+</code> and all-sample outcomes shown together with 95% Wilson intervals, 106 confirmed
-                hourly devnet SHA-256 commitments covering 1,007 of 1,013 sampled mints, equal-budget pool-age
-                benchmarking at <code>/v1/track-record/benchmark</code>, and concrete error case studies).
+                72 h <code>$5K+</code> and all-sample outcomes shown together with 95% Wilson intervals, 111 confirmed
+                hourly devnet SHA-256 commitments covering 1,062 sampled mints, equal-budget pool-age
+                benchmarking with Prospective and Post-Release holdouts at <code>/v1/track-record/benchmark</code>, and
+                concrete error case studies like <code>AU79</code>).
               </p>
             </li>
             <li>
@@ -711,9 +708,11 @@
             <li>
               <h3>Execution</h3>
               <p>
-                <strong>Me → Connect wallet → Sign in with Solana</strong> (one wallet prompt), then
-                set both apps to devnet, reconnect and open a token → <strong>Stamp → Sign with wallet → View on Solana Explorer</strong>.
-                Check that the sheet says Fee sponsored before signing.
+                <strong>Me → Connect wallet → Sign in with Solana</strong> (single-attempt MWA authorization: tapping
+                <strong>Decline</strong> once returns immediately with <code>Declined in wallet</code> and no repeat
+                popup), then set both apps to devnet, reconnect and open a token →
+                <strong>Stamp → Sign with wallet → View on Solana Explorer</strong>. Check that the sheet says Fee
+                sponsored before signing.
               </p>
             </li>
             <li>
@@ -722,11 +721,13 @@
                 Any token → <strong>Guarded swap</strong>: shows contract short-address and listing status next to both
                 pay and receive amounts (plus an explicit same-ticker direction summary), preserves pay currency and
                 amount when switching to a listed token, stops spinning on no-route errors (<code>Change amount</code> /
-                <code>Retry quote</code>), switches unfunded wallets to <strong>Recheck balance</strong>, permanently
-                clears revoked confirmations on refresh, re-verifies clicked snapshot against live quote after awaiting
-                wallet return, and runs a live reverse exit quote for the exact buy amount; pauses buys with extreme
-                impact (≥50%) or no exit route identically at quote and build while keeping sells open. Verifies wallet
-                signer, target mints, amounts, slippage and allowlisted programs locally before opening MWA.
+                <code>Retry quote</code>), shows disabled <strong>Checking balance…</strong> while RPC loads (never
+                flashing <code>Review in wallet</code>), switches unfunded wallets to <strong>Recheck balance</strong>
+                (or <strong>Balance unverified · Recheck</strong> on RPC errors), permanently clears revoked
+                confirmations on refresh, re-verifies clicked snapshot against live quote after awaiting wallet return,
+                and runs a live reverse exit quote for the exact buy amount; pauses buys with extreme impact (≥50%) or
+                no exit route identically at quote and build while keeping sells open. Verifies wallet signer, target
+                mints, amounts, slippage and allowlisted programs locally before opening MWA.
               </p>
             </li>
             <li>
@@ -756,13 +757,18 @@
                 previous account’s watchdogs are no longer listed.
               </li>
               <li>
-                A swap needs mainnet SOL. With an empty wallet you still see the quote, the risk check and the high-risk
-                stop, and MintLens shows how much SOL is missing and switches the button to
-                <strong>Recheck balance</strong> instead of opening the wallet.
+                A swap needs mainnet SOL. While wallet balances load, MintLens shows disabled
+                <strong>Checking balance…</strong> instead of flashing <code>Review in wallet</code>. With an empty
+                wallet you still see the live quote, the risk check and the high-risk stop, and MintLens shows how much
+                SOL is missing and switches the button to <strong>Recheck balance</strong> instead of opening the
+                wallet.
               </li>
               <li>
-                In the Fake Wallet test app, the status line can read “Verification failed” even when Android App Links
-                are verified. Never ignore an identity warning in a real wallet — stop if a production wallet warns.
+                On a fast phone network, Fake Wallet verifies <code>/.well-known/assetlinks.json</code> and shows
+                <strong>Status: Verification successful</strong> with the MintLens icon. On slower proxied or emulator
+                links exceeding Fake Wallet’s 1-second timeout, the status line can still read “Verification failed”
+                even when Android App Links are verified. Never ignore an identity warning in a real wallet — stop if a
+                production wallet warns.
               </li>
             </ul>
           </aside>
@@ -803,9 +809,9 @@
                 alt="Live on-chain track record: 72 h and 24 h outcomes for $5K+ pools and all measured tokens with 95% Wilson bounds and hourly devnet SHA-256 commitments"
               />
               <figcaption>
-                <strong>On-chain proof</strong>At 72 h (12-14 04:36 UTC, 106 batches / 1,007 sealed of 1,013 sampled):
-                53/62 High risk vs 0/17 Low risk on $5K+ pools (AUC 0.868 vs equal-budget pool age 0.839); all 328
-                tokens: 66/268 vs 0/17 (AUC 0.448).
+                <strong>On-chain proof</strong>At 72 h (2026-12-14 09:40 UTC, 111/111 batches / 1,062 sampled): 59/69
+                (85.5%) High risk vs 0/20 (0%) Low risk on $5K+ pools (AUC 0.876 vs equal-budget pool age 0.842); all
+                377 tokens: 74/311 vs 0/20 (AUC 0.452).
               </figcaption>
             </figure>
             <figure>
@@ -832,7 +838,7 @@
             <li>
               <span
                 ><strong>Install.</strong> Download the APK and open it on the phone, or run
-                <code class="cmd">adb install mintlens-v1.1.1.apk</code></span
+                <code class="cmd">adb install mintlens-v1.1.2.apk</code></span
               >
             </li>
             <li>
